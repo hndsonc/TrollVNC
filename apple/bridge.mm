@@ -19,6 +19,7 @@
 #import <dispatch/dispatch.h>
 #import <libkern/OSByteOrder.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 #import <notify.h>
 #import <string.h>
 #import <sys/sysctl.h>
@@ -317,6 +318,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     _started = YES;
     [self publishBonjour];
     [self hookClipboard];
+    TVLog(@"[apple] priming state at start: AssistiveTouch enabled=%d autoAssist=%d keepAliveInterval=%.0f",
+          [PSAssistiveTouchSettingsDetail isEnabled], _autoAssistEnabled,
+          [STHIDEventGenerator sharedGenerator].keepAliveInterval);
     TVLog(@"[apple] started on port %d (%dx%d@%.0fx, model %@, codec %s, auto-unlock %@)", _port, _srcWidth,
           _srcHeight, _scale, _model, _codec == TVAppleCodecH264 ? "H.264" : "HEVC",
           _autoUnlockEnabled ? @"on" : @"off");
@@ -459,8 +463,8 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         // never decoded our High-profile stream (PLI storm, no picture);
         // Main is the profile native screen-sharing encoders use.
         OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                                                      kVTProfileLevel_H264_Main_AutoLevel);
-        TVLog(@"[apple] H.264 Main profile set: %d", (int)profileStatus);
+                                                      kVTProfileLevel_H264_Main_4_2);
+        TVLog(@"[apple] H.264 Main 4.2 profile set: %d", (int)profileStatus);
         if (profileStatus != noErr) {
             profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
                                                  kVTProfileLevel_H264_High_AutoLevel);
@@ -870,7 +874,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
                 id ctx = [[laContext alloc] init];
                 NSError *err = nil;
                 // LAPolicyDeviceOwnerAuthenticationWithBiometrics = 1
-                BOOL bio = [ctx canEvaluatePolicy:1 error:&err];
+                BOOL (*canEval)(id, SEL, NSInteger, NSError **) =
+                    (BOOL (*)(id, SEL, NSInteger, NSError **))objc_msgSend;
+                BOOL bio = canEval(ctx, @selector(canEvaluatePolicy:error:), 1, &err);
                 TVLog(@"[apple] priming: biometry canEvaluate=%d errorCode=%ld",
                       bio, err ? (long)err.code : 0L);
             }

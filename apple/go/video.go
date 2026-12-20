@@ -687,7 +687,17 @@ func avcCBox(sps, pps []byte) []byte {
 // packets for small NALs, FU-A fragmentation for large ones. Marker bit
 // on the last packet of the AU.
 func packetizeH264(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) [][]byte {
-	nals = addFeatureTrailer(nals, media.CodecH264)
+	// Drop SEI (type 6): VT emits a 30-byte SEI on keyframes; native
+	// AVConference streams do not carry it and its depacketizer may
+	// reject the AU. OSS client tolerates either form.
+	filtered := nals[:0:0]
+	for _, nal := range nals {
+		if len(nal) > 0 && nal[0]&0x1f == 6 {
+			continue
+		}
+		filtered = append(filtered, nal)
+	}
+	nals = addFeatureTrailer(filtered, media.CodecH264)
 	var payloads [][]byte
 
 	// Parameter sets go out the way AVConference sends them: not as
