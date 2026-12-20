@@ -18,6 +18,8 @@ on:
       - "apple/**"
       - "Makefile"
       - "src/**"
+      - "app/**"
+      - "prefs/**"
 
 permissions:
   contents: write
