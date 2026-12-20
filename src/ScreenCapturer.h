@@ -77,6 +77,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)endCapture;
 
 /**
+ [apple-mode] Register an additional frame handler alongside the classic
+ one set via startCaptureWithFrameHandler:. Capture runs while at least
+ one handler (classic or additional) is registered; endCapture only
+ clears the classic handler. Returns an opaque token for removal.
+ The frame handler is invoked on the main thread.
+ */
+- (id)addFrameHandler:(void (^)(CMSampleBufferRef sampleBuffer))frameHandler;
+- (void)removeFrameHandler:(id)token;
+
+/**
  Set preferred frame rate range for the CADisplayLink driving capture.
  Pass 0 to any of the arguments to leave it unspecified (system default).
  On iOS 15+, preferredFrameRateRange will be used; on iOS 14, preferredFramesPerSecond uses maxFps.

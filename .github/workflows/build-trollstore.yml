@@ -12,9 +12,12 @@ on:
         required: false
         default: false
   push:
-    branches: [main]
+    branches: [main, apple-mode]
     paths:
       - ".github/workflows/build-trollstore.yml"
+      - "apple/**"
+      - "Makefile"
+      - "src/**"
 
 permissions:
   contents: write
@@ -43,6 +46,15 @@ jobs:
         id: sync
         run: |
           set -euo pipefail
+          # [apple-mode] Never sync upstream or push main from apple-mode;
+          # upstream merges into apple-mode are done manually.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "upstream_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "upstream_short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "On $GITHUB_REF: skipping upstream sync, building this branch as-is."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/owngoal-dev/TrollVNC.git 2>/dev/null || true
@@ -72,7 +84,16 @@ jobs:
         run: |
           set -euo pipefail
           PACKAGE_VERSION=$(grep -E '^export PACKAGE_VERSION' Makefile | awk '{print $4}')
-          TAG="trollstore-v${PACKAGE_VERSION}-${UPSTREAM_SHORT}"
+          if [ "$GITHUB_REF" = "refs/heads/apple-mode" ]; then
+            # [apple-mode] Distinct prerelease tag; never collides with main.
+            TAG="trollstore-v${PACKAGE_VERSION}-${UPSTREAM_SHORT}-apple.${GITHUB_RUN_NUMBER}"
+            echo "apple=1" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            TAG="trollstore-v${PACKAGE_VERSION}-${UPSTREAM_SHORT}"
+            echo "apple=0" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "version=$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if [ "$FORCE" = "true" ] || [ "$CHANGED" = "true" ]; then
@@ -115,11 +136,25 @@ jobs:
         with:
           xcode-version: "16.4"
 
+      - name: Setup Go (apple-mode)
+        if: steps.decide.outputs.build == 'true' && steps.decide.outputs.apple == '1'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apple/go/go.mod
+
+      - name: Build Apple mode Go archive (apple-mode)
+        if: steps.decide.outputs.build == 'true' && steps.decide.outputs.apple == '1'
+        run: |
+          apple/build-apple.sh
+          ls -lh apple/gen/libtrollvnc-apple.a
+
       - name: Build TrollStore package (bootstrap scheme only)
         if: steps.decide.outputs.build == 'true'
+        env:
+          APPLE: ${{ steps.decide.outputs.apple }}
         run: |
           source devkit/bootstrap.sh
-          FINALPACKAGE=1 gmake clean package
+          FINALPACKAGE=1 APPLE="$APPLE" gmake clean package
           ls -lh packages/
 
       - name: Verify and prepare tipa/ipa
@@ -154,7 +189,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.decide.outputs.tag }}
-          name: TrollVNC ${{ steps.decide.outputs.version }} (TrollStore)
+          name: TrollVNC ${{ steps.decide.outputs.version }} (TrollStore)${{ steps.decide.outputs.apple == '1' && ' + Apple mode' || '' }}
           body: |
             TrollVNC ${{ steps.decide.outputs.version }} — non-jailbroken TrollStore build (bootstrap scheme), built by GitHub Actions from upstream owngoal-dev/TrollVNC@${{ steps.sync.outputs.upstream_short }} via this fork. This fork syncs upstream weekly (Mondays 09:30 Asia/Singapore) and rebuilds only when the source has changed.
 
@@ -165,4 +200,4 @@ jobs:
             packages/*.ipa
             packages/SHA256SUMS.txt
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.decide.outputs.prerelease }}

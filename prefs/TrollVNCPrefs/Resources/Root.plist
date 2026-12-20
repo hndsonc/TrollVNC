@@ -153,6 +153,110 @@
 			<string>8 characters max.</string>
 		</dict>
 
+		<!-- [apple-mode] Apple high-performance mode -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Apple Mode</string>
+			<key>footerText</key>
+			<string>Apple high-performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>AppleModeEnabled</string>
+			<key>label</key>
+			<string>Apple Mode</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>ApplePort</string>
+			<key>label</key>
+			<string>Apple Port</string>
+			<key>default</key>
+			<integer>5900</integer>
+			<key>decimal</key>
+			<true/>
+			<key>isNumeric</key>
+			<true/>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>placeholder</key>
+			<string>5900</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>AppleUsername</string>
+			<key>label</key>
+			<string>Apple Username</string>
+			<key>default</key>
+			<string>mobile</string>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>placeholder</key>
+			<string>mobile</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSecureEditTextCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>ApplePassword</string>
+			<key>label</key>
+			<string>Apple Password</string>
+			<key>placeholder</key>
+			<string>Defaults to full-access password</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string></string>
+			<key>footerText</key>
+			<string>When a viewer connects while the device is locked, wake it and enter the passcode automatically. The passcode is stored only on this device in TrollVNC preferences. Numeric passcodes only. Does not work after a reboot before the first manual unlock.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>AutoUnlockEnabled</string>
+			<key>label</key>
+			<string>Auto Unlock</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSecureEditTextCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>AutoUnlockPasscode</string>
+			<key>label</key>
+			<string>Device Passcode</string>
+			<key>isNumeric</key>
+			<true/>
+			<key>placeholder</key>
+			<string>Numeric passcode</string>
+		</dict>
+
 		<!-- Clipboard Sync -->
 		<dict>
 			<key>cell</key>

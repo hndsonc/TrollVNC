@@ -48,6 +48,8 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     IOSurfaceRef mScreenSurface;
     CADisplayLink *mDisplayLink;
     void (^mFrameHandler)(CMSampleBufferRef sampleBuffer);
+    // [apple-mode] Additional handlers keyed by token (see ScreenCapturer.h).
+    NSMutableDictionary<NSUUID *, void (^)(CMSampleBufferRef)> *mExtraHandlers;
     NSInteger mMinFps;
     NSInteger mPreferredFps;
     NSInteger mMaxFps;
@@ -127,6 +129,7 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
     mScreenSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
     mDisplayLink = nil;
     mFrameHandler = NULL;
+    mExtraHandlers = [NSMutableDictionary dictionary];
     mMinFps = 0;
     mPreferredFps = 0;
     mMaxFps = 0;
@@ -262,7 +265,11 @@ static CFIndex sDirtyFrameCount = 0;
 - (void)startCaptureWithFrameHandler:(void (^)(CMSampleBufferRef _Nonnull))frameHandler {
     // Store/replace handler
     mFrameHandler = [frameHandler copy];
+    [self ensureDisplayLink];
+}
 
+// [apple-mode] Start the display link if not already running.
+- (void)ensureDisplayLink {
     if (mDisplayLink) {
         // Already running; nothing else to do
         return;
@@ -305,13 +312,45 @@ static CFIndex sDirtyFrameCount = 0;
     }
 }
 
+// [apple-mode] Additional frame handlers (Apple mode) coexist with the
+// classic handler; capture stops only when no handler remains.
+- (id)addFrameHandler:(void (^)(CMSampleBufferRef))frameHandler {
+    NSUUID *token = [NSUUID UUID];
+    void (^applyBlock)(void) = ^{
+        mExtraHandlers[token] = [frameHandler copy];
+        [self ensureDisplayLink];
+    };
+    if ([NSThread isMainThread])
+        applyBlock();
+    else
+        dispatch_async(dispatch_get_main_queue(), applyBlock);
+    return token;
+}
+
+- (void)removeFrameHandler:(id)token {
+    void (^applyBlock)(void) = ^{
+        [mExtraHandlers removeObjectForKey:token];
+        [self stopDisplayLinkIfIdle];
+    };
+    if ([NSThread isMainThread])
+        applyBlock();
+    else
+        dispatch_async(dispatch_get_main_queue(), applyBlock);
+}
+
+- (void)stopDisplayLinkIfIdle {
+    if (mFrameHandler || mExtraHandlers.count > 0)
+        return;
+    if (mDisplayLink) {
+        [mDisplayLink invalidate];
+        mDisplayLink = nil;
+    }
+}
+
 - (void)endCapture {
     void (^stopBlock)(void) = ^{
-        if (mDisplayLink) {
-            [mDisplayLink invalidate];
-            mDisplayLink = nil;
-        }
         mFrameHandler = nil;
+        [self stopDisplayLinkIfIdle];
     };
 
     if ([NSThread isMainThread]) {
@@ -389,7 +428,7 @@ static CFIndex sDirtyFrameCount = 0;
 #pragma mark - Private Methods
 
 - (void)onDisplayLink:(CADisplayLink *)link {
-    if (!mFrameHandler)
+    if (!mFrameHandler && mExtraHandlers.count == 0)
         return;
 
     // Update the screen contents into our IOSurface
@@ -427,7 +466,11 @@ static CFIndex sDirtyFrameCount = 0;
                                                 &sampleBuffer);
 
     if (status == noErr && sampleBuffer) {
-        mFrameHandler(sampleBuffer);
+        if (mFrameHandler)
+            mFrameHandler(sampleBuffer);
+        // [apple-mode] Fan out to additional handlers.
+        for (void (^handler)(CMSampleBufferRef) in [mExtraHandlers allValues])
+            handler(sampleBuffer);
         CFRelease(sampleBuffer);
     }
 

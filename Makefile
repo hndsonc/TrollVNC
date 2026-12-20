@@ -83,6 +83,17 @@ trollvncserver_FRAMEWORKS += QuartzCore
 trollvncserver_FRAMEWORKS += UIKit
 trollvncserver_FRAMEWORKS += UserNotifications
 
+# [apple-mode] Apple high-performance mode: Go RFB/mediastream adapter
+# (apple/go, built by apple/build-apple.sh) + ObjC bridge. Opt-in via
+# APPLE=1 so other schemes/packages are unaffected.
+ifeq ($(APPLE),1)
+trollvncserver_FILES += apple/bridge.mm
+trollvncserver_CFLAGS += -DTV_APPLE_MODE=1
+trollvncserver_FRAMEWORKS += VideoToolbox
+trollvncserver_LDFLAGS += apple/gen/libtrollvnc-apple.a
+trollvncserver_LDFLAGS += -lresolv
+endif
+
 trollvncserver_PRIVATE_FRAMEWORKS += FrontBoardServices
 
 ifeq ($(THEOS_DEVICE_SIMULATOR),)

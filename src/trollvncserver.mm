@@ -52,6 +52,9 @@
 #import "PSAssistiveTouchSettingsDetail.h"
 #import "STHIDEventGenerator.h"
 #import "ScreenCapturer.h"
+#ifdef TV_APPLE_MODE
+#import "../apple/bridge.h" // [apple-mode] Apple high-performance mode
+#endif
 
 #define LocalizedString(key, comment, bundle, table)                                                                   \
     (NSLocalizedStringFromTableInBundle((key), (table), (bundle), (comment)) ?: (key))
@@ -1014,6 +1017,26 @@ static void parseCLI(int argc, const char *argv[]) {
             continue; // skip adding this arg
         }
 
+#ifdef TV_APPLE_MODE
+        // [apple-mode] -apple on|off, -appleport N
+        if (strcmp(arg, "-apple") == 0) {
+            if (i + 1 >= argc) {
+                TVPrintError("-apple requires on|off");
+                exit(EXIT_FAILURE);
+            }
+            const char *val = argv[++i];
+            TVAppleCLIConfigure(strcmp(val, "on") == 0 ? 1 : 0, 0);
+            continue;
+        }
+        if (strcmp(arg, "-appleport") == 0) {
+            if (i + 1 >= argc) {
+                TVPrintError("-appleport requires a port number");
+                exit(EXIT_FAILURE);
+            }
+            TVAppleCLIConfigure(-1, (int)strtol(argv[++i], NULL, 10));
+            continue;
+        }
+#endif
         __filtered.push_back(arg);
     }
 
@@ -4205,6 +4228,9 @@ int main(int argc, const char *argv[]) {
         prepareBulletinManager();
         prepareClipboardManager();
         prepareScreenCapturer();
+#ifdef TV_APPLE_MODE
+        TVAppleBridgeStartIfEnabled(); // [apple-mode]
+#endif
 
         initializeAndRunRfbServer();
 
