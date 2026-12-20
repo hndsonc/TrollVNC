@@ -661,29 +661,8 @@ func packetizeHEVC(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) []
 	return rtpPackets(payloads, payloadTypeHEVC, ssrc, seq, timestamp)
 }
 
-// avcCBox builds an ISO-BMFF avcC box (size + "avcC" +
-// AVCDecoderConfigurationRecord) from one SPS and one PPS.
-func avcCBox(sps, pps []byte) []byte {
-	record := []byte{
-		1,      // configurationVersion
-		sps[1], // AVCProfileIndication
-		sps[2], // profile_compatibility
-		sps[3], // AVCLevelIndication
-		0xff,   // reserved(6) + lengthSizeMinusOne=3 (4-byte lengths)
-		0xe1,   // reserved(3) + numOfSequenceParameterSets=1
-	}
-	record = binary.BigEndian.AppendUint16(record, uint16(len(sps)))
-	record = append(record, sps...)
-	record = append(record, 1) // numOfPictureParameterSets
-	record = binary.BigEndian.AppendUint16(record, uint16(len(pps)))
-	record = append(record, pps...)
-	box := binary.BigEndian.AppendUint32(nil, uint32(len(record)+8))
-	box = append(box, "avcC"...)
-	return append(box, record...)
-}
-
 // packetizeH264 builds RTP packets for one access unit (RFC 6184):
-// parameter sets as an avcC box inside a STAP-A (see below), single-NAL
+// plain single-NAL parameter sets (see below), single-NAL
 // packets for small NALs, FU-A fragmentation for large ones. Marker bit
 // on the last packet of the AU.
 func packetizeH264(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) [][]byte {
@@ -700,39 +679,14 @@ func packetizeH264(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) []
 	nals = addFeatureTrailer(filtered, media.CodecH264)
 	var payloads [][]byte
 
-	// Parameter sets go out the way AVConference sends them: not as
-	// plain SPS/PPS NAL units, but as an avcC decoder-configuration
-	// record. Open Screen Sharing's depacketizer (processH264 /
-	// avcCParameterSets) only needs that code path if native senders
-	// do this, and it extracts the sets from an avcC box carried as a
-	// STAP-A item whose first byte is the box size's top byte (0x00,
-	// forbidden bit clear but NAL type 0, so it falls through to the
-	// avcC parser). Plain SPS/PPS in a STAP-A decoded fine in the OSS
-	// client but macOS ScreenSharing never initialized its decoder
-	// (constant PLI/FIR, no picture), consistent with AVConference
-	// looking for the avcC record to build its format description.
-	// If either set is missing, fall back to single-NAL packets for
-	// whatever parameter sets are present.
-	sps := findParameterSet(nals, media.CodecH264, 7)
-	pps := findParameterSet(nals, media.CodecH264, 8)
-	if sps != nil && pps != nil && len(sps) >= 4 {
-		box := avcCBox(sps, pps)
-		stap := make([]byte, 0, 1+2+len(box))
-		// STAP-A header: forbidden bit + nal_ref_idc from the SPS, type 24.
-		stap = append(stap, (sps[0]&0xe0)|24)
-		stap = binary.BigEndian.AppendUint16(stap, uint16(len(box)))
-		stap = append(stap, box...)
-		payloads = append(payloads, stap)
-		rest := nals[:0:0]
-		for _, nal := range nals {
-			if t := nal[0] & 0x1f; t == 7 || t == 8 {
-				continue
-			}
-			rest = append(rest, nal)
-		}
-		nals = rest
-	}
-
+	// Parameter sets go out as plain single-NAL SPS/PPS packets
+	// (RFC 6184) ahead of the IDR. The previous avcC-box-in-STAP-A
+	// form decoded in the OSS client but native macOS AVConference
+	// rejected every keyframe in VideoPacketBuffer ("Need image
+	// description", parse result -2145976303, 2026-12-21 Mac log):
+	// its STAP-A parser does not build an image description from a
+	// type-0 avcC item. Plain SPS/PPS is the standard form both
+	// depacketizers accept.
 	for _, nal := range nals {
 		if len(nal) <= maxRTPPayload {
 			payloads = append(payloads, nal)

@@ -69,6 +69,91 @@ static NSDictionary *TVApplePrefs(void) {
     return prefs ?: @{};
 }
 
+// Upgrade migration: keys written only by intermediate apple.12-29
+// builds. Overlay installs keep the prefs domain, and stale/wrong-typed
+// values there broke auto-unlock until uninstall+reset (2026-12-21).
+// Remove them from the domain and ignore them everywhere; validate the
+// types of every Apple/unlock pref we read so a bad type can never
+// crash or silently disable unlock. Passwords/passcode are only ever
+// logged as presence/type/length.
+static NSArray<NSString *> *TVAppleStalePrefKeys(void) {
+    return @[
+        @"AppleUnlockCompat11", @"AppleAudioEnabled", @"AppleDebugUnlockScreenshot",
+        @"AppleStandardModeEnabled", @"AppleBroadcastEnabled",
+    ];
+}
+
+static NSDictionary *TVAppleMigratePrefs(void) {
+    NSDictionary *prefs = TVApplePrefs();
+    NSMutableArray<NSString *> *removed = [NSMutableArray array];
+    for (NSString *key in TVAppleStalePrefKeys()) {
+        if (prefs[key]) {
+            [removed addObject:key];
+            CFPreferencesSetAppValue((__bridge CFStringRef)key, NULL,
+                                     CFSTR("com.82flex.trollvnc"));
+        }
+    }
+    if (removed.count) {
+        CFPreferencesAppSynchronize(CFSTR("com.82flex.trollvnc"));
+        NSLog(@"[apple] prefs migration: removed stale keys %@", removed);
+        prefs = TVApplePrefs();
+    }
+    return prefs;
+}
+
+static NSString *TVAppleStringPref(NSDictionary *prefs, NSString *key) {
+    id value = prefs[key];
+    if ([value isKindOfClass:[NSString class]])
+        return value;
+    if ([value isKindOfClass:[NSNumber class]])
+        return [value stringValue];
+    return nil;
+}
+
+static BOOL TVAppleBoolPref(NSDictionary *prefs, NSString *key, BOOL fallback) {
+    id value = prefs[key];
+    if ([value isKindOfClass:[NSNumber class]] || [value isKindOfClass:[NSString class]])
+        return [value boolValue];
+    return fallback;
+}
+
+// Numeric passcode, sanitized: trim whitespace, convert fullwidth
+// digits, accept NSNumber storage. Returns nil if not 4-10 digits.
+static NSString *TVAppleSanitizedPasscode(NSDictionary *prefs) {
+    NSString *raw = TVAppleStringPref(prefs, @"AutoUnlockPasscode");
+    if (!raw.length)
+        return nil;
+    NSMutableString *digits = [NSMutableString string];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar ch = [raw characterAtIndex:i];
+        if (ch >= 0xFF10 && ch <= 0xFF19)
+            ch = '0' + (ch - 0xFF10);
+        if (ch >= '0' && ch <= '9')
+            [digits appendFormat:@"%C", ch];
+        else if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r')
+            return nil;
+    }
+    return (digits.length >= 4 && digits.length <= 10) ? digits : nil;
+}
+
+static void TVAppleLogRedactedPrefs(NSDictionary *prefs) {
+    NSString *passcode = TVAppleSanitizedPasscode(prefs);
+    NSLog(@"[apple] prefs: AppleModeEnabled=%d ApplePort=%@ AppleUsername=%@ "
+          @"ApplePassword=%@ FullPassword=%@ AppleNoAuthentication=%d "
+          @"AutoUnlockEnabled=%d AutoUnlockPasscode(type=%@ len=%lu valid=%d) "
+          @"AutoAssistEnabled=%d",
+          TVAppleBoolPref(prefs, @"AppleModeEnabled", YES),
+          [prefs[@"ApplePort"] isKindOfClass:[NSNumber class]] ? prefs[@"ApplePort"] : @"default",
+          TVAppleStringPref(prefs, @"AppleUsername") ?: @"mobile",
+          TVAppleStringPref(prefs, @"ApplePassword").length ? @"set" : @"unset",
+          TVAppleStringPref(prefs, @"FullPassword").length ? @"set" : @"unset",
+          TVAppleBoolPref(prefs, @"AppleNoAuthentication", NO),
+          TVAppleBoolPref(prefs, @"AutoUnlockEnabled", NO),
+          prefs[@"AutoUnlockPasscode"] ? NSStringFromClass([prefs[@"AutoUnlockPasscode"] class]) : @"absent",
+          (unsigned long)TVAppleStringPref(prefs, @"AutoUnlockPasscode").length, passcode != nil,
+          TVAppleBoolPref(prefs, @"AutoAssistEnabled", NO));
+}
+
 static NSString *TVAppleHardwareModel(void) {
     char buffer[64] = {0};
     size_t size = sizeof(buffer);
@@ -222,13 +307,11 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     NSLog(@"[apple] startIfEnabled entered (started=%d)", _started);
     if (_started)
         return;
-    NSDictionary *prefs = TVApplePrefs();
+    NSDictionary *prefs = TVAppleMigratePrefs();
     NSLog(@"[apple] prefs keys: %@", [[prefs allKeys] sortedArrayUsingSelector:@selector(compare:)]);
+    TVAppleLogRedactedPrefs(prefs);
 
-    BOOL enabled = YES;
-    NSNumber *enabledN = prefs[@"AppleModeEnabled"];
-    if ([enabledN isKindOfClass:[NSNumber class]])
-        enabled = enabledN.boolValue;
+    BOOL enabled = TVAppleBoolPref(prefs, @"AppleModeEnabled", YES);
     if (gCLIAppleEnabled >= 0)
         enabled = gCLIAppleEnabled != 0;
     if (!enabled) {
@@ -243,19 +326,21 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     if (gCLIApplePort > 0)
         _port = gCLIApplePort;
 
-    _name = prefs[@"AppleName"] ?: prefs[@"DesktopName"] ?: [UIDevice currentDevice].name ?: @"TrollVNC";
-    NSString *username = prefs[@"AppleUsername"] ?: @"mobile";
-    NSString *password = prefs[@"ApplePassword"] ?: prefs[@"FullPassword"];
-    BOOL noAuth = [prefs[@"AppleNoAuthentication"] boolValue];
+    _name = TVAppleStringPref(prefs, @"AppleName") ?: TVAppleStringPref(prefs, @"DesktopName")
+            ?: [UIDevice currentDevice].name ?: @"TrollVNC";
+    NSString *username = TVAppleStringPref(prefs, @"AppleUsername") ?: @"mobile";
+    NSString *password = TVAppleStringPref(prefs, @"ApplePassword")
+                         ?: TVAppleStringPref(prefs, @"FullPassword");
+    BOOL noAuth = TVAppleBoolPref(prefs, @"AppleNoAuthentication", NO);
     if (!password.length && !noAuth) {
         TVLog(@"[apple] no ApplePassword/FullPassword set and AppleNoAuthentication is off; not starting "
               @"(set a password in TrollVNC settings)");
         return;
     }
 
-    _autoUnlockEnabled = [prefs[@"AutoUnlockEnabled"] boolValue];
-    _autoAssistEnabled = [prefs[@"AutoAssistEnabled"] boolValue];
-    _autoUnlockPasscode = prefs[@"AutoUnlockPasscode"];
+    _autoUnlockEnabled = TVAppleBoolPref(prefs, @"AutoUnlockEnabled", NO);
+    _autoAssistEnabled = TVAppleBoolPref(prefs, @"AutoAssistEnabled", NO);
+    _autoUnlockPasscode = TVAppleSanitizedPasscode(prefs);
 
     NSDictionary *props = [[ScreenCapturer sharedCapturer] renderProperties];
     _srcWidth = [props[(__bridge NSString *)kIOSurfaceWidth] intValue];
@@ -462,14 +547,12 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         // Main, not High: macOS ScreenSharing's AVConference H.264 path
         // never decoded our High-profile stream (PLI storm, no picture);
         // Main is the profile native screen-sharing encoders use.
+        // Main AutoLevel only: Main_4_2 fails -12900 on A9 and the old
+        // High fallback made the SPS declare High while the answer
+        // feature string declares the Main/CABAC set.
         OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                                                      kVTProfileLevel_H264_Main_4_2);
-        TVLog(@"[apple] H.264 Main 4.2 profile set: %d", (int)profileStatus);
-        if (profileStatus != noErr) {
-            profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                                                 kVTProfileLevel_H264_High_AutoLevel);
-            TVLog(@"[apple] H.264 High profile fallback set: %d", (int)profileStatus);
-        }
+                                                      kVTProfileLevel_H264_Main_AutoLevel);
+        TVLog(@"[apple] H.264 Main AutoLevel profile set: %d", (int)profileStatus);
     } else {
         OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
                                                       kVTProfileLevel_HEVC_Main_AutoLevel);
@@ -925,6 +1008,17 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
             _unlockFailures = 0;
             return;
         }
+        // Fresh prefs read per unlock attempt: password/passcode
+        // changes apply without restart, and a stale cfprefsd cache at
+        // process start (the two-restarts ritual) cannot wedge unlock.
+        {
+            NSDictionary *fresh = TVAppleMigratePrefs();
+            _autoUnlockEnabled = TVAppleBoolPref(fresh, @"AutoUnlockEnabled", NO);
+            _autoUnlockPasscode = TVAppleSanitizedPasscode(fresh);
+            _autoAssistEnabled = TVAppleBoolPref(fresh, @"AutoAssistEnabled", NO);
+            TVLog(@"[apple] unlock: fresh prefs AutoUnlockEnabled=%d passcodeLen=%lu",
+                  _autoUnlockEnabled, (unsigned long)_autoUnlockPasscode.length);
+        }
         if (!_autoUnlockEnabled || !_autoUnlockPasscode.length) {
             TVLog(@"[apple] locked; auto-unlock not configured, viewer sees lock screen");
             return;
@@ -1010,10 +1104,15 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
     // ~426pt, top row ~162pt, columns at 160 +/- 71pt.
     BOOL smallPhone = homeButton && points.height <= 568;
 
-    double colPitch = [prefs[@"AutoUnlockPadColPitch"] doubleValue] ?: (isPad ? 110 : points.width * 0.223);
-    double rowPitch = [prefs[@"AutoUnlockPadRowPitch"] doubleValue] ?: (smallPhone ? 88 : 95);
-    double bottomInset = [prefs[@"AutoUnlockPadBottomInset"] doubleValue]
-                             ?: (isPad ? points.height / 2 - 140 : (smallPhone ? 142 : (homeButton ? 150 : 190)));
+    double colPitch = [prefs[@"AutoUnlockPadColPitch"] doubleValue];
+    if (!(colPitch >= 30 && colPitch <= 200))
+        colPitch = isPad ? 110 : points.width * 0.223;
+    double rowPitch = [prefs[@"AutoUnlockPadRowPitch"] doubleValue];
+    if (!(rowPitch >= 40 && rowPitch <= 160))
+        rowPitch = smallPhone ? 88 : 95;
+    double bottomInset = [prefs[@"AutoUnlockPadBottomInset"] doubleValue];
+    if (!(bottomInset >= 40 && bottomInset <= points.height * 0.8))
+        bottomInset = isPad ? points.height / 2 - 140 : (smallPhone ? 142 : (homeButton ? 150 : 190));
 
     int row, col;
     if (digit == 0) {

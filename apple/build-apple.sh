@@ -75,21 +75,65 @@ patch("internal/rfb/media/server_source.go", [(
 
 patch("internal/rfb/media/server_negotiation.go", [
     (
+        'import (\n\t"bytes"\n\t"compress/zlib"\n\t"encoding/binary"\n',
+        'import (\n\t"bytes"\n\t"compress/zlib"\n\t"encoding/binary"\n\t"encoding/hex"\n\t"fmt"\n',
+    ),
+    (
         '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n',
         '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n'
-        '\tanswerFeatureStringH264    = "FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;SW:4;AR:16/9,5/8;XR:16/9,5/8;"\n',
+        '\tanswerFeatureStringH264    = "FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;SW:4;AR:16/9,5/8;XR:16/9,5/8;"\n'
+        '\t// Native macOS (2026-12-21 log): with the HEVC-narrowed rule\n'
+        '\t// formats=128 in an H.264 answer, AVConference configured\n'
+        '\t// rxPayloadType=123 but its VideoPacketBuffer rejected every\n'
+        '\t// keyframe ("Need image description"). 128 is the HEVC screen\n'
+        '\t// answer narrowing of the offer bitmap 0xc3c3; for H.264 keep\n'
+        '\t// the full offered bitmap so no field declares HEVC-only.\n'
+        '\tanswerRuleFormatsH264      = screenFormats\n',
     ),
     (
         "\tpayload.addUint(1, payloadTypeHEVC)\n",
         "\tpayloadType, featureString, parameterSets := uint64(payloadTypeHEVC), answerFeatureString, uint64(parameterSetsHEVC)\n"
+        "\truleFormats := uint64(answerVideoRuleFormats)\n"
         "\tif info.Codec == CodecH264 {\n"
         "\t\tpayloadType, featureString, parameterSets = payloadTypeH264, answerFeatureStringH264, parameterSetsH264\n"
+        "\t\truleFormats = answerRuleFormatsH264\n"
         "\t}\n"
         "\tpayload.addUint(1, payloadType)\n",
     ),
     (
+        "\t\trule.addUint(3, answerVideoRuleFormats)\n",
+        "\t\trule.addUint(3, ruleFormats)\n",
+    ),
+    (
         "\tpayload.addBytes(3, []byte(answerFeatureString))\n\tpayload.addUint(4, parameterSetsHEVC)\n",
         "\tpayload.addBytes(3, []byte(featureString))\n\tpayload.addUint(4, parameterSets)\n",
+    ),
+    (
+        # Feature string declares LTR; stream field 7 must agree (offer
+        # sets it to 1). Answer previously sent 0 for H.264.
+        "\tstream.addUint(7, boolUint(info.LTRP))\n",
+        "\tstream.addUint(7, boolUint(info.LTRP || info.Codec == CodecH264))\n",
+    ),
+    (
+        "func boolUint(value bool) uint64 {",
+        "// DescribeAnswer renders every answer field AVConference may key\n"
+        "// codec/size/decoder choice on, plus the full blob hex, for log\n"
+        "// correlation with the Mac client log.\n"
+        "func DescribeAnswer(info ServerVideoInfo, pixelFormat PixelFormats) string {\n"
+        "\tpayloadType, featureString, parameterSets := uint64(payloadTypeHEVC), answerFeatureString, uint64(parameterSetsHEVC)\n"
+        "\truleFormats := uint64(answerVideoRuleFormats)\n"
+        "\tif info.Codec == CodecH264 {\n"
+        "\t\tpayloadType, featureString, parameterSets = payloadTypeH264, answerFeatureStringH264, parameterSetsH264\n"
+        "\t\truleFormats = answerRuleFormatsH264\n"
+        "\t}\n"
+        "\treturn fmt.Sprintf(\"codec=%v payloadType=%d ruleFormats=%#x parameterSets=%d feature=%q width=%d height=%d tiles=%d ltrp=%v pixelFormat=%d hdr=%#x endpointModel=%s blob=%s\",\n"
+        "\t\tinfo.Codec, payloadType, ruleFormats, parameterSets, featureString,\n"
+        "\t\tinfo.Width, info.Height, info.TilesPerFrame,\n"
+        "\t\tinfo.LTRP || info.Codec == CodecH264, pixelFormat,\n"
+        "\t\t1<<hdrModeStandard, answerEndpointModel,\n"
+        "\t\thex.EncodeToString(answerVideoBlob(info, pixelFormat)))\n"
+        "}\n\n"
+        "func boolUint(value bool) uint64 {",
     ),
 ])
 # Accessibility viewer messages (client message 0x25, gated on the 0x24
@@ -817,6 +861,7 @@ patch("internal/rfb/media/server_stream.go", [
 """,
         """	s.logger.Info("media stream started", "ssrc", info.SSRC, "width", info.Width, "height", info.Height,
 		"codec", info.Codec, "tiles", info.TilesPerFrame, "pixel_format", answer.PixelFormat,
+		"answer", DescribeAnswer(info, answer.PixelFormat),
 		"sound", audio != nil, "target", s.video.currentTarget())
 """,
     ),

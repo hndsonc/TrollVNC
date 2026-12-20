@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
@@ -123,9 +124,9 @@ func TestPacketizeH264Keyframe(t *testing.T) {
 	seq := uint16(200)
 	packets := packetizeH264([][]byte{sps, pps, idr}, 0x11223344, &seq, 48000)
 
-	// 1 STAP-A + ceil(3000/(1200-2)) FU-A packets.
-	if len(packets) != 1+3 {
-		t.Fatalf("want 4 packets, got %d", len(packets))
+	// SPS + PPS single-NAL + ceil(3000/(1200-2)) FU-A packets.
+	if len(packets) != 2+3 {
+		t.Fatalf("want 5 packets, got %d", len(packets))
 	}
 	for i, packet := range packets {
 		if packet[0] != 0x80 {
@@ -151,46 +152,17 @@ func TestPacketizeH264Keyframe(t *testing.T) {
 			t.Fatalf("packet %d too large: %d", i, len(packet))
 		}
 	}
-	// STAP-A carrying one avcC box item (the AVConference form), not
-	// plain SPS/PPS NALs: type 24 header (nal_ref_idc copied from SPS),
-	// then a length-prefixed box whose record embeds SPS and PPS.
-	stap := packets[0][12:]
-	if stap[0] != 0x78 {
-		t.Fatalf("first packet should be STAP-A 0x78, got %#x", stap[0])
+	// Plain single-NAL SPS then PPS ahead of the IDR (RFC 6184);
+	// native AVConference rejected the avcC-in-STAP-A form.
+	if !bytes.Equal(packets[0][12:], sps) {
+		t.Fatalf("first packet should be plain SPS: %x", packets[0][12:])
 	}
-	size := int(binary.BigEndian.Uint16(stap[1:]))
-	box := stap[3 : 3+size]
-	if 3+size != len(stap) {
-		t.Fatalf("STAP-A trailing bytes: %d vs %d", 3+size, len(stap))
-	}
-	if string(box[4:8]) != "avcC" || int(binary.BigEndian.Uint32(box)) != len(box) {
-		t.Fatalf("STAP-A item is not an avcC box: %x", box)
-	}
-	record := box[8:]
-	if record[0] != 1 || record[1] != sps[1] || record[2] != sps[2] || record[3] != sps[3] ||
-		record[4] != 0xff || record[5] != 0xe1 {
-		t.Fatalf("bad avcC record header: %x", record[:6])
-	}
-	at := 6
-	spsSize := int(binary.BigEndian.Uint16(record[at:]))
-	if !bytes.Equal(record[at+2:at+2+spsSize], sps) {
-		t.Fatalf("avcC SPS mismatch: %x vs %x", record[at+2:at+2+spsSize], sps)
-	}
-	at += 2 + spsSize
-	if record[at] != 1 {
-		t.Fatalf("avcC PPS count %d", record[at])
-	}
-	at++
-	ppsSize := int(binary.BigEndian.Uint16(record[at:]))
-	if !bytes.Equal(record[at+2:at+2+ppsSize], pps) {
-		t.Fatalf("avcC PPS mismatch: %x vs %x", record[at+2:at+2+ppsSize], pps)
-	}
-	if at+2+ppsSize != len(record) {
-		t.Fatalf("avcC record trailing bytes: %d vs %d", at+2+ppsSize, len(record))
+	if !bytes.Equal(packets[1][12:], pps) {
+		t.Fatalf("second packet should be plain PPS: %x", packets[1][12:])
 	}
 	// FU-A headers: indicator type 28 with IDR nal_ref_idc, S bit on
 	// first, E bit on last, original type 5 preserved.
-	fuFirst := packets[1][12:]
+	fuFirst := packets[2][12:]
 	if fuFirst[0] != 0x7c || fuFirst[1]&0x80 == 0 || fuFirst[1]&0x1f != 5 {
 		t.Fatalf("bad first FU-A header %x", fuFirst[:2])
 	}
@@ -201,14 +173,14 @@ func TestPacketizeH264Keyframe(t *testing.T) {
 	// Reassemble FU-A bodies: the IDR body plus the EOD feature-trailer
 	// control byte appended to the last VCL NAL.
 	var body []byte
-	for _, packet := range packets[1:] {
+	for _, packet := range packets[2:] {
 		body = append(body, packet[12+2:]...)
 	}
 	if want := append(bytes.Clone(idr[1:]), featureTrailerEndOfFrame); !bytes.Equal(body, want) {
 		t.Fatalf("FU-A reassembly mismatch: %d vs %d bytes", len(body), len(want))
 	}
-	if seq != 204 {
-		t.Fatalf("seq should advance to 204, got %d", seq)
+	if seq != 205 {
+		t.Fatalf("seq should advance to 205, got %d", seq)
 	}
 	// Small non-keyframe AU: single-NAL packet, marker set, EOD trailer
 	// byte appended to the slice.
@@ -287,5 +259,26 @@ func TestCapBitrate(t *testing.T) {
 	// Tiny screen floors at 2 Mbit/s; zero client max means uncapped client.
 	if got := capBitrate(0, 320, 480, media.CodecH264); got != 2_000_000 {
 		t.Fatalf("floor = %d", got)
+	}
+}
+
+func TestDescribeAnswerH264ActualSize(t *testing.T) {
+	info := media.ServerVideoInfo{
+		SSRC: 1, ReceiverSSRC: 2, Width: 640, Height: 1136,
+		FrameRate: 60, PixelFormat: media.PixelFormat420VideoRange,
+		TilesPerFrame: 1, Codec: media.CodecH264,
+	}
+	got := media.DescribeAnswer(info, media.PixelFormat420VideoRange)
+	for _, want := range []string{
+		"payloadType=123", "ruleFormats=0xc3c3", "parameterSets=1",
+		"width=640", "height=1136", "tiles=1", "ltrp=true",
+		"pixelFormat=2", "blob=",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("answer description missing %q: %s", want, got)
+		}
+	}
+	if strings.Contains(got, "ruleFormats=0x80") || strings.Contains(got, "3840") {
+		t.Fatalf("answer still declares HEVC/virtual-display fields: %s", got)
 	}
 }
