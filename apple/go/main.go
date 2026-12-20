@@ -17,10 +17,13 @@ import "C"
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"net"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
@@ -101,12 +104,15 @@ func startApple(port int, name, username, password string, noAuth bool, width, h
 		},
 		DeviceModel: model,
 		Media: media.ServerStreamConfig{
-			VideoPort:       uint16(port) + 1,
-			AudioPort:       uint16(port) + 2,
-			DisableAudioLeg: true,
-			ListenUDP: func(p uint16) (*net.UDPConn, error) {
-				return net.ListenUDP("udp", &net.UDPAddr{Port: int(p)})
-			},
+			VideoPort: uint16(port) + 1,
+			AudioPort: uint16(port) + 2,
+			// Audio leg enabled (silent source, see OpenAudio): OSS's
+			// own iOS server, which macOS ScreenSharing can connect
+			// to, always announces both legs; with audio=0 in the
+			// ports message macOS never sent its media offer in the
+			// 2026-12-20 device log. A failed audio bind degrades to
+			// video-only in the generated media layer.
+			ListenUDP: listenMediaUDP,
 		},
 	})
 	if err != nil {
@@ -197,8 +203,9 @@ type handler bridge
 func (h *handler) b() *bridge { return (*bridge)(h) }
 
 // DeviceLocked lets the generated server defer new negotiation
-// messages (accessibility broadcasts, virtual-display settle) until
-// auto-unlock completes, keeping the locked session apple.11-shaped.
+// messages (accessibility broadcasts, virtual-display settle, silent
+// audio leg) until auto-unlock completes, keeping the locked session
+// apple.11-shaped.
 func (h *handler) DeviceLocked() bool {
 	b := h.b()
 	b.mu.Lock()
@@ -296,8 +303,8 @@ func (h *handler) OpenVideo(ctx context.Context, request media.ServerVideoReques
 	if video == nil {
 		return nil, fmt.Errorf("apple: video feed not ready")
 	}
-	b.logf("OpenVideo mode=%s tiles=%d maxBitrate=%d audio=%v clientSSRC=%d",
-		request.Mode, request.TilesPerFrame, request.MaximumBitrate, request.Audio, request.ClientSSRC)
+	b.logf("OpenVideo mode=%s tiles=%d maxBitrate=%d audio=%v pixelFormats=%#x clientSSRC=%d",
+		request.Mode, request.TilesPerFrame, request.MaximumBitrate, request.Audio, uint32(request.PixelFormats), request.ClientSSRC)
 	// Wake/unlock also on video open: the viewer may connect while the
 	// display is asleep even if the session started unlocked-but-dark.
 	if C.tv_call_lock_state(cb) == 1 {
@@ -306,8 +313,61 @@ func (h *handler) OpenVideo(ctx context.Context, request media.ServerVideoReques
 	return video.open(request, screen)
 }
 
+// OpenAudio returns a silent source: the answer carries an audio blob
+// and the audio leg stays up (RTCP sender reports flow), but no audio
+// packets are sent. TrollVNC has no system-audio capture; a present but
+// silent leg matches native servers' negotiation shape better than an
+// empty audio answer, which macOS ScreenSharing may reject.
 func (h *handler) OpenAudio() (media.ServerAudioSource, error) {
-	return nil, media.ErrAudioUnsupported
+	var seed [4]byte
+	_, _ = rand.Read(seed[:])
+	source := &silentAudioSource{info: media.ServerAudioInfo{
+		SSRC: binary.BigEndian.Uint32(seed[:]) | 1,
+	}}
+	h.b().logf("OpenAudio: silent audio source ssrc=%d", source.info.SSRC)
+	return source, nil
+}
+
+type silentAudioSource struct {
+	info media.ServerAudioInfo
+}
+
+func (s *silentAudioSource) Info() media.ServerAudioInfo { return s.info }
+
+func (s *silentAudioSource) ReadPacket(ctx context.Context, buffer []byte) (int, bool, error) {
+	<-ctx.Done()
+	return 0, false, ctx.Err()
+}
+
+func (s *silentAudioSource) WriteRTCP(packet []byte) error { return nil }
+
+func (s *silentAudioSource) Close() error { return nil }
+
+// listenMediaUDP binds a mediastream UDP port with SO_REUSEADDR/
+// SO_REUSEPORT, mirroring the client leg (media dialLeg): viewers bind
+// the same port number locally, and preemption rebinds the port
+// immediately after closing the previous owner's leg.
+func listenMediaUDP(port uint16) (*net.UDPConn, error) {
+	config := net.ListenConfig{
+		Control: func(network, address string, raw syscall.RawConn) error {
+			var optionErr error
+			err := raw.Control(func(fd uintptr) {
+				optionErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+				if optionErr == nil {
+					optionErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1)
+				}
+			})
+			if err != nil {
+				return err
+			}
+			return optionErr
+		},
+	}
+	conn, err := config.ListenPacket(context.Background(), "udp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.UDPConn), nil
 }
 
 func main() {}

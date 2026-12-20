@@ -83,13 +83,14 @@ func TestPacketizeKeyframe(t *testing.T) {
 	if fuLast[2]&0x40 == 0 {
 		t.Fatalf("last FU missing E bit: %x", fuLast[:3])
 	}
-	// Reassemble FU bodies and compare with the IDR body.
+	// Reassemble FU bodies: the IDR body plus the EOD feature-trailer
+	// control byte appended to the last VCL NAL.
 	var body []byte
 	for _, packet := range packets[1:] {
 		body = append(body, packet[12+3:]...)
 	}
-	if !bytes.Equal(body, idr[2:]) {
-		t.Fatalf("FU reassembly mismatch: %d vs %d bytes", len(body), len(idr)-2)
+	if want := append(bytes.Clone(idr[2:]), featureTrailerEndOfFrame); !bytes.Equal(body, want) {
+		t.Fatalf("FU reassembly mismatch: %d vs %d bytes", len(body), len(want))
 	}
 	if seq != 104 {
 		t.Fatalf("seq should advance to 104, got %d", seq)
@@ -150,22 +151,42 @@ func TestPacketizeH264Keyframe(t *testing.T) {
 			t.Fatalf("packet %d too large: %d", i, len(packet))
 		}
 	}
-	// STAP-A: type 24 header (nal_ref_idc copied from SPS), then
-	// length-prefixed SPS/PPS.
+	// STAP-A carrying one avcC box item (the AVConference form), not
+	// plain SPS/PPS NALs: type 24 header (nal_ref_idc copied from SPS),
+	// then a length-prefixed box whose record embeds SPS and PPS.
 	stap := packets[0][12:]
 	if stap[0] != 0x78 {
 		t.Fatalf("first packet should be STAP-A 0x78, got %#x", stap[0])
 	}
-	at := 1
-	for _, want := range [][]byte{sps, pps} {
-		size := int(binary.BigEndian.Uint16(stap[at:]))
-		if !bytes.Equal(stap[at+2:at+2+size], want) {
-			t.Fatalf("STAP-A unit mismatch: %x vs %x", stap[at+2:at+2+size], want)
-		}
-		at += 2 + size
+	size := int(binary.BigEndian.Uint16(stap[1:]))
+	box := stap[3 : 3+size]
+	if 3+size != len(stap) {
+		t.Fatalf("STAP-A trailing bytes: %d vs %d", 3+size, len(stap))
 	}
-	if at != len(stap) {
-		t.Fatalf("STAP-A trailing bytes: %d vs %d", at, len(stap))
+	if string(box[4:8]) != "avcC" || int(binary.BigEndian.Uint32(box)) != len(box) {
+		t.Fatalf("STAP-A item is not an avcC box: %x", box)
+	}
+	record := box[8:]
+	if record[0] != 1 || record[1] != sps[1] || record[2] != sps[2] || record[3] != sps[3] ||
+		record[4] != 0xff || record[5] != 0xe1 {
+		t.Fatalf("bad avcC record header: %x", record[:6])
+	}
+	at := 6
+	spsSize := int(binary.BigEndian.Uint16(record[at:]))
+	if !bytes.Equal(record[at+2:at+2+spsSize], sps) {
+		t.Fatalf("avcC SPS mismatch: %x vs %x", record[at+2:at+2+spsSize], sps)
+	}
+	at += 2 + spsSize
+	if record[at] != 1 {
+		t.Fatalf("avcC PPS count %d", record[at])
+	}
+	at++
+	ppsSize := int(binary.BigEndian.Uint16(record[at:]))
+	if !bytes.Equal(record[at+2:at+2+ppsSize], pps) {
+		t.Fatalf("avcC PPS mismatch: %x vs %x", record[at+2:at+2+ppsSize], pps)
+	}
+	if at+2+ppsSize != len(record) {
+		t.Fatalf("avcC record trailing bytes: %d vs %d", at+2+ppsSize, len(record))
 	}
 	// FU-A headers: indicator type 28 with IDR nal_ref_idc, S bit on
 	// first, E bit on last, original type 5 preserved.
@@ -177,21 +198,94 @@ func TestPacketizeH264Keyframe(t *testing.T) {
 	if fuLast[1]&0x40 == 0 || fuLast[1]&0x80 != 0 {
 		t.Fatalf("bad last FU-A header %x", fuLast[:2])
 	}
-	// Reassemble FU-A bodies and compare with the IDR body.
+	// Reassemble FU-A bodies: the IDR body plus the EOD feature-trailer
+	// control byte appended to the last VCL NAL.
 	var body []byte
 	for _, packet := range packets[1:] {
 		body = append(body, packet[12+2:]...)
 	}
-	if !bytes.Equal(body, idr[1:]) {
-		t.Fatalf("FU-A reassembly mismatch: %d vs %d bytes", len(body), len(idr)-1)
+	if want := append(bytes.Clone(idr[1:]), featureTrailerEndOfFrame); !bytes.Equal(body, want) {
+		t.Fatalf("FU-A reassembly mismatch: %d vs %d bytes", len(body), len(want))
 	}
 	if seq != 204 {
 		t.Fatalf("seq should advance to 204, got %d", seq)
 	}
-	// Small non-keyframe AU: single-NAL packet, marker set.
+	// Small non-keyframe AU: single-NAL packet, marker set, EOD trailer
+	// byte appended to the slice.
 	seq = 7
 	single := packetizeH264([][]byte{{0x41, 0x9a, 1, 2}}, 1, &seq, 0)
-	if len(single) != 1 || single[0][1] != 0x80|payloadTypeH264 || single[0][12] != 0x41 {
+	if len(single) != 1 || single[0][1] != 0x80|payloadTypeH264 ||
+		!bytes.Equal(single[0][12:], []byte{0x41, 0x9a, 1, 2, featureTrailerEndOfFrame}) {
 		t.Fatalf("bad single-NAL packet: %x", single)
+	}
+	// Slice ending in two zero bytes: emulation-prevention 0x03 before
+	// the trailer control byte, which stays the last byte.
+	seq = 7
+	zeros := packetizeH264([][]byte{{0x41, 0x9a, 0, 0}}, 1, &seq, 0)
+	if !bytes.Equal(zeros[0][12:], []byte{0x41, 0x9a, 0, 0, 0x03, featureTrailerEndOfFrame}) {
+		t.Fatalf("bad emulation-prevented trailer: %x", zeros[0][12:])
+	}
+	// Parameter sets without a VCL NAL (should not happen) get no trailer.
+	if got := addFeatureTrailer([][]byte{sps, pps}, media.CodecH264); len(got[1]) != len(pps) {
+		t.Fatalf("trailer appended to non-VCL AU: %x", got)
+	}
+}
+
+func TestPrepareAccessUnit(t *testing.T) {
+	sps := []byte{0x67, 0x4d, 0x00, 0x28, 1, 2, 3}
+	pps := []byte{0x68, 0xee, 0x3c, 0x80}
+	idr := []byte{0x65, 0x88, 9, 9}
+	cache := make(map[int][]byte)
+
+	// Duplicated parameter sets (bridge copy + in-band copy) collapse
+	// to one each and populate the cache.
+	out, injected := prepareAccessUnit([][]byte{sps, pps, sps, pps, idr}, media.CodecH264, true, cache)
+	if injected || len(out) != 3 {
+		t.Fatalf("dedupe: injected=%v nals=%d", injected, len(out))
+	}
+	// A later PLI keyframe without parameter sets gets the cached ones
+	// prepended in canonical order.
+	out, injected = prepareAccessUnit([][]byte{idr}, media.CodecH264, true, cache)
+	if !injected || len(out) != 3 || !bytes.Equal(out[0], sps) || !bytes.Equal(out[1], pps) {
+		t.Fatalf("inject: injected=%v out=%x", injected, out)
+	}
+	// Non-keyframes are never injected.
+	out, injected = prepareAccessUnit([][]byte{{0x41, 0x9a}}, media.CodecH264, false, cache)
+	if injected || len(out) != 1 {
+		t.Fatalf("non-keyframe inject: injected=%v nals=%d", injected, len(out))
+	}
+	// HEVC: VPS/SPS/PPS canonical order on injection.
+	vps := []byte{32 << 1, 0x01, 1}
+	hsps := []byte{33 << 1, 0x01, 2}
+	hpps := []byte{34 << 1, 0x01, 3}
+	hidr := []byte{19 << 1, 0x01, 4}
+	hcache := make(map[int][]byte)
+	prepareAccessUnit([][]byte{vps, hsps, hpps, hidr}, media.CodecHEVC, true, hcache)
+	out, injected = prepareAccessUnit([][]byte{hidr}, media.CodecHEVC, true, hcache)
+	if !injected || len(out) != 4 || nalTypeOf(out[0], media.CodecHEVC) != 32 ||
+		nalTypeOf(out[1], media.CodecHEVC) != 33 || nalTypeOf(out[2], media.CodecHEVC) != 34 {
+		t.Fatalf("HEVC inject: injected=%v out=%x", injected, out)
+	}
+	if missing := missingParameterSets(out, media.CodecHEVC); len(missing) != 0 {
+		t.Fatalf("missing after inject: %v", missing)
+	}
+}
+
+func TestCapBitrate(t *testing.T) {
+	// iPhone SE H.264: 640x1136, client asks 60 Mbit/s.
+	if got := capBitrate(60_000_000, 640, 1136, media.CodecH264); got < 7_000_000 || got > 9_000_000 {
+		t.Fatalf("SE H.264 cap = %d, want ~7.8 Mbit/s", got)
+	}
+	// Client maximum below the cap wins.
+	if got := capBitrate(5_000_000, 640, 1136, media.CodecH264); got != 5_000_000 {
+		t.Fatalf("client max not respected: %d", got)
+	}
+	// Large HEVC screen clamps at 25 Mbit/s.
+	if got := capBitrate(60_000_000, 3024, 1964, media.CodecHEVC); got != 25_000_000 {
+		t.Fatalf("HEVC clamp = %d", got)
+	}
+	// Tiny screen floors at 2 Mbit/s; zero client max means uncapped client.
+	if got := capBitrate(0, 320, 480, media.CodecH264); got != 2_000_000 {
+		t.Fatalf("floor = %d", got)
 	}
 }

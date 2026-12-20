@@ -201,3 +201,19 @@ jobs:
             packages/SHA256SUMS.txt
           draft: false
           prerelease: ${{ steps.decide.outputs.prerelease }}
+
+      - name: Prune old releases (keep 1 formal + 1 prerelease)
+        if: steps.decide.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false)] | sort_by(.id) | reverse
+                  | (map(select(.prerelease == false)) | .[1:][] | .tag_name),
+                    (map(select(.prerelease == true))  | .[1:][] | .tag_name)' \
+          | while read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "Deleting old release $tag"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+            done

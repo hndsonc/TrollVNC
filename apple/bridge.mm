@@ -145,6 +145,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 - (BOOL)isHomeButtonDevice;
 - (CGPoint)passcodePadPointForDigit:(int)digit;
 - (void)encoderOutput:(CMSampleBufferRef)sampleBuffer;
+- (void)encoderFrameDone;
 @end
 
 @implementation TVAppleBridge {
@@ -167,6 +168,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     BOOL _videoRunning;
     BOOL _forceKeyframe;
     int64_t _bitrate;
+    int _inFlight;            // frames submitted to VT, not yet output
+    int _droppedFrames;       // frames skipped while encoder was behind
+    NSDate *_lastKeyframeAt;  // forced-IDR throttle
     dispatch_queue_t _encodeQueue;
 
     // Input
@@ -367,6 +371,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         }
         if (![self createEncoderWithFps:fps maxBitrate:maxBitrate])
             return;
+        self->_inFlight = 0;
+        self->_droppedFrames = 0;
+        self->_lastKeyframeAt = nil;
         self->_videoRunning = YES;
         self->_forceKeyframe = YES;
         __weak TVAppleBridge *weakSelf = self;
@@ -414,7 +421,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     _encoderHeight = _srcHeight & ~1;
 
     NSDictionary *poolAttrs = @{
-        (NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @4,
+        (NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @6,
     };
     NSDictionary *bufferAttrs = @{
         (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
@@ -444,20 +451,21 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     if (h264) {
+        // Main, not High: macOS ScreenSharing's AVConference H.264 path
+        // never decoded our High-profile stream (PLI storm, no picture);
+        // Main is the profile native screen-sharing encoders use.
         OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                                                      kVTProfileLevel_H264_High_AutoLevel);
+                                                      kVTProfileLevel_H264_Main_AutoLevel);
+        TVLog(@"[apple] H.264 Main profile set: %d", (int)profileStatus);
         if (profileStatus != noErr) {
-            TVLog(@"[apple] H.264 High profile set failed: %d; trying Main", (int)profileStatus);
             profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                                                 kVTProfileLevel_H264_Main_AutoLevel);
-            if (profileStatus != noErr)
-                TVLog(@"[apple] H.264 Main profile set failed: %d; keeping encoder default", (int)profileStatus);
+                                                 kVTProfileLevel_H264_High_AutoLevel);
+            TVLog(@"[apple] H.264 High profile fallback set: %d", (int)profileStatus);
         }
     } else {
         OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
                                                       kVTProfileLevel_HEVC_Main_AutoLevel);
-        if (profileStatus != noErr)
-            TVLog(@"[apple] HEVC Main profile set failed: %d; keeping encoder default", (int)profileStatus);
+        TVLog(@"[apple] HEVC Main profile set: %d", (int)profileStatus);
     }
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ExpectedFrameRate,
                          (__bridge CFTypeRef)@(fps > 0 ? fps : 60));
@@ -465,11 +473,18 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     // safety net so a lost keyframe never wedges the viewer for long.
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
                          (__bridge CFTypeRef)@10);
-    VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ColorPrimaries,
-                         kCVImageBufferColorPrimaries_ITU_R_709_2);
-    VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_TransferFunction,
-                         kCVImageBufferTransferFunction_ITU_R_709_2);
-    VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    // 709 color description. Range: VT writes limited-range (video
+    // range) VUI for this BGRA input, and the Go side answers
+    // PixelFormat420VideoRange for H.264 to match (it previously
+    // answered full-range, contradicting the SPS).
+    OSStatus primariesStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ColorPrimaries,
+                                                    kCVImageBufferColorPrimaries_ITU_R_709_2);
+    OSStatus transferStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_TransferFunction,
+                                                   kCVImageBufferTransferFunction_ITU_R_709_2);
+    OSStatus matrixStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_YCbCrMatrix,
+                                                 kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    TVLog(@"[apple] encoder color 709 set: primaries=%d transfer=%d matrix=%d", (int)primariesStatus,
+          (int)transferStatus, (int)matrixStatus);
 
     _bitrate = maxBitrate > 0 ? maxBitrate : 20000000;
     [self applyBitrate:_bitrate];
@@ -480,14 +495,23 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 - (void)applyBitrate:(int64_t)bitsPerSecond {
     if (!_encoder || bitsPerSecond <= 0)
         return;
+    if (_bitrate > 0 && (bitsPerSecond > _bitrate * 11 / 10 || bitsPerSecond < _bitrate * 9 / 10))
+        TVLog(@"[apple] encoder bitrate %lld -> %lld", _bitrate, bitsPerSecond);
     _bitrate = bitsPerSecond;
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(bitsPerSecond));
-    // DataRateLimits: [bytes, seconds] pairs; cap bursts at 1.5x average.
-    NSArray *limits = @[ @(bitsPerSecond * 3 / 16), @1 ];
+    // DataRateLimits: [bytes, seconds] pairs; cap bursts at 1.5x average
+    // over a 0.5 s window (tighter than 1 s: smaller IDR bursts on Wi-Fi).
+    NSArray *limits = @[ @(bitsPerSecond * 3 / 32), @0.5 ];
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
 }
 
 - (void)requestKeyframe {
+    // Throttle forced IDRs: PLI storms after loss otherwise keep the
+    // encoder emitting huge keyframes instead of recovering smoothly.
+    NSDate *now = [NSDate date];
+    if (_lastKeyframeAt && [now timeIntervalSinceDate:_lastKeyframeAt] < 0.5)
+        return;
+    _lastKeyframeAt = now;
     _forceKeyframe = YES;
     [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
 }
@@ -501,6 +525,13 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 - (void)handleFrame:(CMSampleBufferRef)sampleBuffer {
     if (!_videoRunning || !_encoder)
         return;
+    // Encoder behind (A9 H.264 at 60 fps while sliding): skip frames
+    // instead of queueing stale ones. A forced keyframe always goes out.
+    if (_inFlight >= 3 && !_forceKeyframe) {
+        if (++_droppedFrames % 120 == 1)
+            TVLog(@"[apple] encoder behind, dropped %d frames so far", _droppedFrames);
+        return;
+    }
     CVPixelBufferRef source = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!source)
         return;
@@ -536,12 +567,18 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         frameProps = @{(NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES};
     }
     // The output callback releases the pooled buffer (passed as source refcon).
+    __sync_add_and_fetch(&_inFlight, 1);
     OSStatus status = VTCompressionSessionEncodeFrame(_encoder, copy, pts, kCMTimeInvalid,
                                                       (__bridge CFDictionaryRef)frameProps, copy, NULL);
     if (status != noErr) {
+        __sync_sub_and_fetch(&_inFlight, 1);
         CVPixelBufferRelease(copy);
         TVLog(@"[apple] VTCompressionSessionEncodeFrame failed: %d", (int)status);
     }
+}
+
+- (void)encoderFrameDone {
+    __sync_sub_and_fetch(&_inFlight, 1);
 }
 
 - (void)encoderOutput:(CMSampleBufferRef)sampleBuffer {
@@ -602,6 +639,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 static void TVAppleEncoderOutput(void *outputCallbackRefCon, void *sourceFrameRefCon, OSStatus status,
                                  VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
     TVAppleBridge *bridge = (__bridge TVAppleBridge *)outputCallbackRefCon;
+    [bridge encoderFrameDone];
     if (status == noErr && sampleBuffer)
         [bridge encoderOutput:sampleBuffer];
     if (sourceFrameRefCon)

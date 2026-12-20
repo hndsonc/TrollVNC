@@ -148,12 +148,38 @@ patch("internal/rfb/server_events.go", [
 
 patch("internal/rfb/server_session.go", [
     (
+        'import (\n\t"context"\n',
+        'import (\n\t"bytes"\n\t"context"\n',
+    ),
+    (
+        'import (\n\t"bytes"\n\t"context"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"\n\t"log/slog"\n\t"math"\n\t"net"\n\t"slices"\n',
+        'import (\n\t"bytes"\n\t"context"\n\t"encoding/binary"\n\t"errors"\n\t"fmt"\n\t"io"\n\t"log/slog"\n\t"math"\n\t"net"\n\t"slices"\n\t"strings"\n',
+    ),
+    (
         """\tcase clientPasteboard:""",
         """\tcase clientAccessibility:
 \t\tif len(message) >= 17 {
 \t\t\tfeature := binary.LittleEndian.Uint32(message[1:])
+\t\t\tpeerMessage := binary.LittleEndian.Uint32(message[5:])
 \t\t\tmessageID := binary.LittleEndian.Uint32(message[9:])
 \t\t\tdata := message[17:]
+\t\t\t// OSS 1.1.0 peer actions ride in an NSKeyedArchiver dictionary;
+\t\t\t// the action string is plain in the bplist. Log it (takeOver
+\t\t\t// timing feeds the media-preemption reason) without decoding.
+\t\t\taction := ""
+\t\t\tfor _, candidate := range []string{"takeOver", "occupied", "released", "query"} {
+\t\t\t\tif bytes.Contains(data, []byte(candidate)) {
+\t\t\t\t\taction = candidate
+\t\t\t\t\tbreak
+\t\t\t\t}
+\t\t\t}
+\t\t\ts.logger.Info("accessibility peer message", "feature", feature, "message", peerMessage,
+\t\t\t\t"messageID", messageID, "action", action, "bytes", len(data))
+\t\t\tif action == "takeOver" {
+\t\t\t\ts.access.Lock()
+\t\t\t\ts.peerTakeOverAt = time.Now()
+\t\t\t\ts.access.Unlock()
+\t\t\t}
 \t\t\tpacket := make([]byte, 0, 15+len(data))
 \t\t\tpacket = append(packet, 0x15)
 \t\t\tpacket = binary.LittleEndian.AppendUint32(packet, feature)
@@ -190,12 +216,29 @@ print("[build-apple] accessibility peer-message patch applied", file=sys.stderr)
 # media flows. Settle the request with a resize round-trip: report the
 # requested size once, then immediately report the real size again. The
 # media stream dimensions never change.
+#
+# macOS ScreenSharing.app caveat (2026-12-20 device log): it requests a
+# 3840x2160 virtual display, then SetEncodings/media, but never sends the
+# media offer after our ports message, holding the media claim forever.
+# Against OSS's own iOS server (which macOS can connect to, README) there
+# is no resize round-trip before the ports message and the audio leg is
+# enabled. So for large landscape requests (macOS-style; OSS iOS asks
+# portrait-ish window sizes) defer the settle until the media offer
+# arrives or 1.5s pass: a native endpoint (offer endpoint info is not
+# OSS's hardcoded Mac14,3/2215.5.1/25G72) skips the settle entirely, an
+# OSS endpoint settles on offer, and no offer falls back to settle +
+# re-send ports. Portrait/small requests settle immediately as before.
 patch("internal/rfb/server_session.go", [
     (
         "\tmedia            *media.ServerStream\n\tlastLayoutAnswer time.Time\n",
         "\tmedia            *media.ServerStream\n\tlastLayoutAnswer time.Time\n"
         "\tdisplayRequested [2]int // virtual-display size asked for, 0 = none\n"
         "\tdisplaySettle    bool   // a display request still needs settling\n"
+        "\tdisplayDeferred  bool   // settle deferred until offer/timeout (large landscape request)\n"
+        "\tdisplaySettleGen int    // generation of the pending settle, for timers\n"
+        "\tmediaClaimedAt   time.Time\n"
+        "\tmediaOfferAt     time.Time\n"
+        "\tpeerTakeOverAt   time.Time\n"
         "\tpendingAccessibility [][]byte // 0x15 broadcasts queued while locked\n"
         "\tunlockWaiter     bool   // unlock-flush goroutine running\n",
     ),
@@ -212,7 +255,7 @@ patch("internal/rfb/server_session.go", [
 		s.send(framebufferUpdate(rectangles...))
 	}
 """,
-        """	s.logger.Debug("set encodings", "encodings", fmt.Sprint(encodings))
+        """	s.logger.Info("set encodings", "encodings", fmt.Sprint(encodings))
 	if len(rectangles) > 0 {
 		s.send(framebufferUpdate(rectangles...))
 	}
@@ -237,29 +280,72 @@ patch("internal/rfb/server_session.go", [
         """func (s *ServerSession) answerDisplayRequest(message []byte) {
 	// Message 0x1d: 4-byte header, 8-byte body head, 0x9c-byte descriptor,
 	// then 0x1c-byte modes starting with pixel width/height and point
-	// width/height (u32 BE each; see virtualDisplayMessage).
+	// width/height (u32 BE each; see virtualDisplayMessage). Descriptor
+	// maximum size is at 150/154, mode refresh (f64) at 184, HDR flag
+	// (u32) at 192.
 	requested := [2]int{}
+	var point, maximum [2]int
+	var refresh float64
+	var hdr uint32
 	if len(message) >= 184 {
 		pixelWidth := int(binary.BigEndian.Uint32(message[168:]))
 		pixelHeight := int(binary.BigEndian.Uint32(message[172:]))
 		if pixelWidth >= 16 && pixelWidth <= 16384 && pixelHeight >= 16 && pixelHeight <= 16384 {
 			requested = [2]int{pixelWidth, pixelHeight}
 		}
+		point = [2]int{int(binary.BigEndian.Uint32(message[176:])), int(binary.BigEndian.Uint32(message[180:]))}
+		maximum = [2]int{int(binary.BigEndian.Uint32(message[150:])), int(binary.BigEndian.Uint32(message[154:]))}
 	}
+	if len(message) >= 196 {
+		refresh = math.Float64frombits(binary.BigEndian.Uint64(message[184:]))
+		hdr = binary.BigEndian.Uint32(message[192:])
+	}
+	// Large landscape requests are macOS ScreenSharing-style (3840x2160);
+	// OSS iOS asks for portrait-ish window sizes and needs the settle
+	// immediately. Defer the macOS-style settle until the media offer
+	// (native viewers skip it) or a fallback timeout, so no resize
+	// round-trip precedes the media ports message.
+	deferred := requested[0] >= 1920 && requested[0] > requested[1]
 	s.access.Lock()
 	s.displayRequested = requested
 	s.displaySettle = true
+	s.displayDeferred = deferred
+	s.displaySettleGen++
+	generation := s.displaySettleGen
 	s.access.Unlock()
-	s.logger.Info("virtual display requested on fixed-size screen", "requested", requested)
+	s.logger.Info("virtual display requested on fixed-size screen", "requested", requested,
+		"point", point, "maximum", maximum, "refresh", refresh, "hdr", hdr,
+		"bytes", len(message), "settleDeferred", deferred)
+	if deferred {
+		s.scheduleDisplaySettle(generation, 0)
+		return
+	}
 	s.settleDisplayRequest()
 }
 
-// settleDisplayRequest answers a virtual-display request this fixed-size
-// server cannot honour with a resize round-trip (requested size, then the
-// real size), so clients waiting for the display to settle (OSS 1.1.0)
-// release held video. No-op until the initial layout has been sent; the
-// request is then settled from setEncodings.
+func (s *ServerSession) scheduleDisplaySettle(generation, attempt int) {
+	time.AfterFunc(1500*time.Millisecond, func() {
+		s.settleDisplay(true, generation, attempt)
+	})
+}
+
+// settleDisplayRequest is the setEncodings path: settle a pending
+// non-deferred request once the initial layout has been sent.
 func (s *ServerSession) settleDisplayRequest() {
+	s.settleDisplay(false, 0, 0)
+}
+
+// settleDisplay answers a virtual-display request this fixed-size server
+// cannot honour with a resize round-trip (requested size, then the real
+// size), so clients waiting for the display to settle (OSS 1.1.0) release
+// held video. Deferred requests only settle when forced (media offer or
+// fallback timer); a viewer whose offer endpoint is not OSS's hardcoded
+// Mac14,3/2215.5.1/25G72 (i.e. native ScreenSharing) skips the settle
+// entirely, matching OSS's own iOS server, which never resizes. If the
+// fallback timer fires with no offer yet, settle and re-send the media
+// ports in case the viewer dropped the first ports message while
+// reconfiguring its display.
+func (s *ServerSession) settleDisplay(force bool, generation, attempt int) {
 	if s.server.handlerLocked() {
 		s.access.Lock()
 		pending := s.displaySettle
@@ -271,11 +357,40 @@ func (s *ServerSession) settleDisplayRequest() {
 		return
 	}
 	s.access.Lock()
-	if !s.displaySettle || !s.layoutSent || s.ending {
+	if !s.displaySettle || s.ending || s.ctx.Err() != nil {
 		s.access.Unlock()
 		return
 	}
+	if generation != 0 && generation != s.displaySettleGen {
+		s.access.Unlock()
+		return
+	}
+	if s.displayDeferred && !force {
+		s.access.Unlock()
+		return
+	}
+	if !s.layoutSent {
+		s.access.Unlock()
+		if force && attempt < 20 {
+			s.scheduleDisplaySettle(generation, attempt+1)
+		}
+		return
+	}
+	stream := s.media
+	var stats media.ServerStreamStats
+	if stream != nil {
+		stats = stream.Stats()
+	}
+	if stats.Offered && !ossOfferEndpoint(stats.OfferEndpoint) {
+		s.displaySettle = false
+		s.displayDeferred = false
+		s.access.Unlock()
+		s.logger.Info("skipping virtual-display resize settle for native viewer",
+			"endpoint", fmt.Sprintf("%q", stats.OfferEndpoint))
+		return
+	}
 	s.displaySettle = false
+	s.displayDeferred = false
 	s.lastLayoutAnswer = time.Now()
 	screen := s.screen
 	if screen.Width <= 0 || screen.Height <= 0 {
@@ -292,13 +407,28 @@ func (s *ServerSession) settleDisplayRequest() {
 	second := s.layoutLocked(screen)
 	s.access.Unlock()
 	s.logger.Info("settling virtual display request with resize round-trip",
-		"requested", fake.Width, "x", fake.Height, "actual", screen.Width, "x", screen.Height)
+		"requested", fake.Width, "x", fake.Height, "actual", screen.Width, "x", screen.Height,
+		"forced", force, "offered", stats.Offered)
 	if len(first) > 0 {
 		s.send(framebufferUpdate(first...))
 	}
 	if len(second) > 0 {
 		s.send(framebufferUpdate(second...))
 	}
+	if force && stream != nil && !stats.Offered {
+		s.logger.Info("no media offer yet; re-sending media ports after display settle")
+		s.send(mediaStreamUpdate(stream.PortsMessage()))
+	}
+}
+
+// ossOfferEndpoint reports whether an offer's endpoint info matches Open
+// Screen Sharing's hardcoded client identity (offer.go:
+// endpointDeviceModel/endpointAVConferenceVersion/endpointOSBuild). The
+// endpoint info is a protobuf blob; the strings are plain inside it.
+func ossOfferEndpoint(endpoint string) bool {
+	return strings.Contains(endpoint, "Mac14,3") &&
+		strings.Contains(endpoint, "2215.5.1") &&
+		strings.Contains(endpoint, "25G72")
 }
 
 // ensureUnlockWaiter flushes queued accessibility broadcasts and the
@@ -339,7 +469,7 @@ func (s *ServerSession) ensureUnlockWaiter() {
 				if len(pending) > 0 {
 					s.logger.Info("flushed queued accessibility messages after unlock", "count", len(pending))
 				}
-				s.settleDisplayRequest()
+				s.settleDisplay(true, 0, 0)
 				return
 			}
 			time.Sleep(250 * time.Millisecond)
@@ -347,10 +477,383 @@ func (s *ServerSession) ensureUnlockWaiter() {
 		s.logger.Info("unlock waiter timed out; queued messages dropped")
 	}()
 }
+
 """,
     ),
 ])
 print("[build-apple] fixed-size virtual-display settle patch applied", file=sys.stderr)
+# Media preemption (personal single-user server, newest viewer wins):
+# upstream claimMedia refuses a second viewer while the first holds the
+# media claim, so a viewer that never sends its offer (macOS
+# ScreenSharing, 2026-12-20 log) blocks every later viewer until it
+# disconnects or the process restarts. Transfer the claim instead: the
+# previous owner is notified with a busy error (OSS clients treat that
+# as taken-over and do not retry; a takeOver peer message from the new
+# viewer is already broadcast by the accessibility patch above), its
+# media leg is closed before the new stream listens on the same UDP
+# ports, and the preemption is logged with both addresses and how long
+# the victim had been idle (no offer, or no RTCP since).
+patch("internal/rfb/server.go", [
+    (
+        """func (s *Server) claimMedia(session *ServerSession) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.mediaOwner != nil && s.mediaOwner != session {
+		return false
+	}
+	s.mediaOwner = session
+	return true
+}
+""",
+        """// claimMedia transfers the single media claim to session and returns
+// the previous owner (nil if none or session itself), which the caller
+// must preempt outside the server lock.
+func (s *Server) claimMedia(session *ServerSession) *ServerSession {
+	s.access.Lock()
+	defer s.access.Unlock()
+	previous := s.mediaOwner
+	s.mediaOwner = session
+	if previous == session {
+		return nil
+	}
+	return previous
+}
+
+func (s *Server) isMediaOwner(session *ServerSession) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.mediaOwner == session
+}
+""",
+    ),
+])
+
+patch("internal/rfb/server_session.go", [
+    (
+        """func (s *ServerSession) startMedia() {
+	if !s.server.claimMedia(s) {
+		s.logger.Info("media stream refused: another viewer has it")
+		s.mediaWanted = false
+		s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBusy, media.ServerErrorBusySubCode)))
+		return
+	}
+""",
+        """func (s *ServerSession) startMedia() {
+	victim := s.server.claimMedia(s)
+	s.access.Lock()
+	s.mediaClaimedAt = time.Now()
+	s.mediaOfferAt = time.Time{}
+	s.access.Unlock()
+	if victim != nil {
+		s.preemptMedia(victim)
+	}
+""",
+    ),
+    (
+        """	stream, err := media.ListenServerStream(config)
+	if err != nil {
+		s.server.releaseMedia(s)
+		s.mediaWanted = false
+		s.logger.Warn("media stream", "error", err)
+		s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBadConfiguration, 0)))
+		return
+	}
+""",
+        """	stream, err := media.ListenServerStream(config)
+	if err != nil {
+		s.server.releaseMedia(s)
+		s.mediaWanted = false
+		s.logger.Warn("media stream", "error", err)
+		s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBadConfiguration, 0)))
+		return
+	}
+	if !s.server.isMediaOwner(s) {
+		// A newer viewer claimed the media stream while this one was
+		// starting (and already preempted us); do not send ports.
+		_ = stream.Close()
+		s.mediaWanted = false
+		s.logger.Info("media stream superseded by a newer viewer before ports")
+		s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBusy, media.ServerErrorBusySubCode)))
+		return
+	}
+""",
+    ),
+    (
+        """func (s *ServerSession) stopMedia() {""",
+        """// preemptMedia closes victim's media leg after s took over the claim.
+// The victim keeps its RFB session; only the media stream ends. Closing
+// happens before s listens on the same UDP ports.
+func (s *ServerSession) preemptMedia(victim *ServerSession) {
+	victim.access.Lock()
+	stream := victim.media
+	victim.media = nil
+	victim.mediaWanted = false
+	claimedAt := victim.mediaClaimedAt
+	offerAt := victim.mediaOfferAt
+	victim.access.Unlock()
+	var stats media.ServerStreamStats
+	if stream != nil {
+		stats = stream.Stats()
+	}
+	lastActivity := claimedAt
+	if offerAt.After(lastActivity) {
+		lastActivity = offerAt
+	}
+	if stats.LastClientReport.After(lastActivity) {
+		lastActivity = stats.LastClientReport
+	}
+	idle := time.Duration(0)
+	if !lastActivity.IsZero() {
+		idle = time.Since(lastActivity)
+	}
+	s.access.Lock()
+	takeOver := !s.peerTakeOverAt.IsZero() && time.Since(s.peerTakeOverAt) < 10*time.Second
+	s.access.Unlock()
+	reason := "newest-viewer"
+	switch {
+	case takeOver:
+		reason = "accessibility-takeover"
+	case !stats.Offered && idle > 10*time.Second:
+		reason = "idle-no-offer"
+	case stats.Offered && idle > 15*time.Second:
+		reason = "idle-no-rtcp"
+	}
+	s.logger.Info("media stream preempted",
+		"victim", victim.conn.RemoteAddr().String(), "victimSession", victim.id,
+		"idle", idle.Round(time.Millisecond), "offered", stats.Offered,
+		"clientReports", stats.ClientReports, "reason", reason)
+	victim.logger.Info("media stream taken over by another viewer",
+		"by", s.conn.RemoteAddr().String(), "idle", idle.Round(time.Millisecond), "reason", reason)
+	victim.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBusy, media.ServerErrorBusySubCode)))
+	if stream != nil {
+		_ = stream.Close()
+	}
+}
+
+func (s *ServerSession) stopMedia() {""",
+    ),
+    (
+        """func (s *ServerSession) handleOffer(message []byte) {
+	s.access.Lock()
+	stream := s.media
+	s.access.Unlock()
+	if stream == nil {
+		if s.server.mediaTakenBy(s) {
+			s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBusy, media.ServerErrorBusySubCode)))
+		} else {
+			s.logger.Debug("media offer without a media stream")
+			s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBadConfiguration, 0)))
+		}
+		return
+	}
+	err := stream.HandleOffer(message)
+	if err != nil {
+		s.logger.Debug("media offer", "error", err)
+	}
+}
+""",
+        """func (s *ServerSession) handleOffer(message []byte) {
+	s.access.Lock()
+	stream := s.media
+	s.access.Unlock()
+	if stream == nil {
+		taken := s.server.mediaTakenBy(s)
+		s.logger.Info("media offer without a media stream", "takenByAnotherViewer", taken, "bytes", len(message))
+		if taken {
+			s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBusy, media.ServerErrorBusySubCode)))
+		} else {
+			s.send(mediaStreamUpdate(media.ErrorMessage(media.ServerErrorBadConfiguration, 0)))
+		}
+		return
+	}
+	s.access.Lock()
+	s.mediaOfferAt = time.Now()
+	settlePending := s.displaySettle
+	settleGeneration := s.displaySettleGen
+	s.access.Unlock()
+	err := stream.HandleOffer(message)
+	if err != nil {
+		s.logger.Info("media offer failed", "error", err, "bytes", len(message))
+		return
+	}
+	if settlePending {
+		// Deferred (macOS-style) display request: OSS endpoints settle
+		// now that media is starting, native endpoints skip the settle.
+		s.settleDisplay(true, settleGeneration, 0)
+	}
+}
+""",
+    ),
+    (
+        """	default:
+		s.logger.Debug("client message", "type", fmt.Sprintf("%#02x", message[0]), "bytes", len(message))
+""",
+        """	case clientViewerInfo:
+		// Viewer info (0x21): version fields then a capability bitmap.
+		// Logged verbatim: it distinguishes native ScreenSharing from
+		// OSS clients in negotiation reports.
+		var fields []uint32
+		for offset := 6; offset+4 <= len(message) && len(fields) < 7; offset += 4 {
+			fields = append(fields, binary.BigEndian.Uint32(message[offset:]))
+		}
+		bitmap := []byte{}
+		if len(message) > 34 {
+			bitmap = message[34:]
+		}
+		s.logger.Info("viewer info", "fields", fields, "bitmap", fmt.Sprintf("%x", bitmap), "bytes", len(message))
+	default:
+		s.logger.Debug("client message", "type", fmt.Sprintf("%#02x", message[0]), "bytes", len(message))
+""",
+    ),
+])
+print("[build-apple] media preemption patch applied", file=sys.stderr)
+
+# Silent audio leg only when unlocked: macOS ScreenSharing never sent
+# its media offer with audio=0 in the ports message (2026-12-20 log),
+# while OSS's own iOS server always announces both legs. The leg is
+# silent (no audio transmission; user scope excludes audio), and while
+# locked it stays disabled so the unlocking session is apple.11-shaped;
+# it returns on the next, unlocked session.
+patch("internal/rfb/server_session.go", [(
+    "\tconfig := s.server.options.Media\n",
+    "\tconfig := s.server.options.Media\n"
+    "\tif s.server.handlerLocked() && !config.DisableAudioLeg {\n"
+    "\t\tconfig.DisableAudioLeg = true\n"
+    "\t\ts.logger.Info(\"media stream: device locked, audio leg disabled for this session (apple.11 session shape)\")\n"
+    "\t}\n",
+)])
+
+# Negotiation logging + activity tracking in the media layer, and audio
+# leg degradation: offer codecs/mode/tiles/audio/endpoint per viewer at
+# Info (was Debug, invisible in device logs), last-RTCP time for the
+# preemption idle calculation, answer codec in the started log, and a
+# failed audio-leg bind no longer kills the video leg.
+patch("internal/rfb/media/server_negotiation.go", [
+    (
+        "\tMode           int\n\tSSRC           uint32\n",
+        "\tMode           int\n\tSSRC           uint32\n\tCodecs         []uint64 // payload types offered, video only\n\tEndpoint       string   // raw avcMediaStreamOptionRemoteEndpointInfo\n\tDirection      int64    // avcMediaStreamNegotiatorDirection, 0 if absent\n",
+    ),
+    (
+        """	mode, _ := dictionary["avcMediaStreamNegotiatorMode"].(int64)
+	stream.Mode = int(mode)
+""",
+        """	mode, _ := dictionary["avcMediaStreamNegotiatorMode"].(int64)
+	stream.Mode = int(mode)
+	if endpoint, isData := dictionary["avcMediaStreamOptionRemoteEndpointInfo"].([]byte); isData {
+		stream.Endpoint = string(endpoint)
+	}
+	stream.Direction, _ = dictionary["avcMediaStreamNegotiatorDirection"].(int64)
+""",
+    ),
+    (
+        """	width, _ := settings.uint(4)
+""",
+        """	for _, payload := range settings.messages(3) {
+		if payloadType, ok := payload.uint(1); ok {
+			stream.Codecs = append(stream.Codecs, payloadType)
+		}
+	}
+	width, _ := settings.uint(4)
+""",
+    ),
+])
+
+patch("internal/rfb/media/server_stream.go", [
+    (
+        'import (\n\t"context"\n\t"errors"\n',
+        'import (\n\t"context"\n\t"errors"\n\t"fmt"\n',
+    ),
+    (
+        "\tVideoTarget      netip.AddrPort\n\tAudioTarget      netip.AddrPort\n\tRunning          bool\n}",
+        "\tVideoTarget      netip.AddrPort\n\tAudioTarget      netip.AddrPort\n\tRunning          bool\n\tOffered          bool\n\tLastClientReport time.Time\n\tOfferEndpoint    string\n\tOfferCodecs      []uint64\n}",
+    ),
+    (
+        "\taccess          sync.Mutex\n\tclosed          bool\n",
+        "\taccess          sync.Mutex\n\tclosed          bool\n\tlastReport      atomic.Int64 // unix nano of last authenticated client RTCP\n\tofferEndpoint   string\n\tofferCodecs     []uint64\n",
+    ),
+    (
+        """	if !config.DisableAudioLeg {
+		audioConn, err := config.ListenUDP(config.AudioPort)
+		if err != nil {
+			cancel()
+			_ = videoConn.Close()
+			return nil, E.Cause(err, "media: listen on UDP port ", config.AudioPort)
+		}
+		_ = audioConn.SetReadBuffer(serverReadBuffer)
+		s.audio = newServerLeg("audio", audioConn, audioSampleRate, initial, config.Logger)
+	}
+""",
+        """	if !config.DisableAudioLeg {
+		audioConn, err := config.ListenUDP(config.AudioPort)
+		if err != nil {
+			// Degrade to video-only instead of failing the whole
+			// stream if the audio port is unavailable.
+			if config.Logger != nil {
+				config.Logger.Warn("media: audio leg unavailable, continuing video-only",
+					"port", config.AudioPort, "error", err)
+			}
+		} else {
+			_ = audioConn.SetReadBuffer(serverReadBuffer)
+			s.audio = newServerLeg("audio", audioConn, audioSampleRate, initial, config.Logger)
+		}
+	}
+""",
+    ),
+    (
+        """	s.logger.Debug("media offer", "video_mode", offer.Video.Mode, "audio_mode", offer.Audio.Mode,
+		"width", offer.Video.Width, "height", offer.Video.Height, "frame_rate_60", offer.FrameRate60,
+		"pixel_formats", offer.Video.PixelFormats, "maximum_bitrate", offer.Video.MaximumBitrate)
+""",
+        """	s.offerEndpoint = offer.Video.Endpoint
+	s.offerCodecs = offer.Video.Codecs
+	s.logger.Info("media offer", "video_mode", offer.Video.Mode, "audio_mode", offer.Audio.Mode,
+		"audio_present", offer.Audio.Present, "direction", offer.Video.Direction,
+		"width", offer.Video.Width, "height", offer.Video.Height, "tiles", offer.Video.TilesPerFrame,
+		"frame_rate_60", offer.FrameRate60, "pixel_formats", offer.Video.PixelFormats,
+		"maximum_bitrate", offer.Video.MaximumBitrate, "codecs", offer.Video.Codecs,
+		"endpoint", fmt.Sprintf("%q", offer.Video.Endpoint))
+""",
+    ),
+    (
+        """	s.logger.Info("media stream started", "ssrc", info.SSRC, "width", info.Width, "height", info.Height,
+		"sound", audio != nil, "target", s.video.currentTarget())
+""",
+        """	s.logger.Info("media stream started", "ssrc", info.SSRC, "width", info.Width, "height", info.Height,
+		"codec", info.Codec, "tiles", info.TilesPerFrame, "pixel_format", answer.PixelFormat,
+		"sound", audio != nil, "target", s.video.currentTarget())
+""",
+    ),
+    (
+        """func (s *ServerStream) Stats() ServerStreamStats {
+	s.access.Lock()
+	stats := s.stats
+	stats.Running = s.session != nil
+	s.access.Unlock()
+""",
+        """func (s *ServerStream) Stats() ServerStreamStats {
+	s.access.Lock()
+	stats := s.stats
+	stats.Running = s.session != nil
+	stats.Offered = s.offered
+	stats.OfferEndpoint = s.offerEndpoint
+	stats.OfferCodecs = s.offerCodecs
+	s.access.Unlock()
+	if nano := s.lastReport.Load(); nano != 0 {
+		stats.LastClientReport = time.Unix(0, nano)
+	}
+""",
+    ),
+    (
+        """	leg.clientReports++
+	missed := leg.latchLocked(from)
+""",
+        """	leg.clientReports++
+	s.lastReport.Store(now.UnixNano())
+	missed := leg.latchLocked(from)
+""",
+    ),
+])
+print("[build-apple] media negotiation logging patch applied", file=sys.stderr)
 print("[build-apple] H.264 negotiation patch applied", file=sys.stderr)
 PYEOF
 
