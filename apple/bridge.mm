@@ -25,6 +25,7 @@
 #import <unistd.h>
 
 #import "../src/ClipboardManager.h"
+#import "../include-spi/PSAssistiveTouchSettingsDetail.h"
 #import "../src/Logging.h"
 #import "../src/STHIDEventGenerator.h"
 #import "../src/ScreenCapturer.h"
@@ -178,7 +179,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 
     // Session / keep-alive
     int _sessionCount;
-    uint32_t _powerAssertion; // IOPMAssertionID, 0 = none
+    uint32_t _powerAssertion;
+    BOOL _autoAssistEnabled; // classic-connect parity priming
+    BOOL _hidPrimed;         // hardwareUnlock sent once per process // IOPMAssertionID, 0 = none
 
     // Auto-unlock
     BOOL _autoUnlockEnabled;
@@ -250,6 +253,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     }
 
     _autoUnlockEnabled = [prefs[@"AutoUnlockEnabled"] boolValue];
+    _autoAssistEnabled = [prefs[@"AutoAssistEnabled"] boolValue];
     _autoUnlockPasscode = prefs[@"AutoUnlockPasscode"];
 
     NSDictionary *props = [[ScreenCapturer sharedCapturer] renderProperties];
@@ -830,6 +834,47 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
             }
         }
         [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+        // Classic-connect parity priming (2026-12-21 device result:
+        // auto-unlock only worked after one classic VNC connect).
+        // Mirror every side effect of the classic client-connect path
+        // (trollvncserver.mm clientConnected) that an Apple session
+        // lacked, before wakeAndUnlock runs (SessionStarted calls
+        // sessionChanged first). Unlock sequence itself unchanged.
+        if (!_hidPrimed) {
+            _hidPrimed = YES;
+            // Immediate ACUnlock: classic keep-alive only fires after
+            // >=30s; sending it now primes the HID sender registration
+            // with backboardd before the first menuPress.
+            [gen hardwareUnlock];
+            TVLog(@"[apple] priming: hardwareUnlock (ACUnlock) sent");
+        }
+        [[ClipboardManager sharedManager] start];
+        TVLog(@"[apple] priming: clipboard listening started");
+#if !TARGET_OS_SIMULATOR
+        if (_autoAssistEnabled && ![PSAssistiveTouchSettingsDetail isEnabled]) {
+            [PSAssistiveTouchSettingsDetail setEnabled:YES];
+            TVLog(@"[apple] priming: AssistiveTouch enabled (AutoAssist)");
+        } else {
+            TVLog(@"[apple] priming: AssistiveTouch autoAssist=%d enabled=%d",
+                  _autoAssistEnabled, [PSAssistiveTouchSettingsDetail isEnabled]);
+        }
+#endif
+        TVLog(@"[apple] priming: keepAliveInterval=30 powerAssertion=%u lockstate=%d blanked=%d",
+              _powerAssertion, TVAppleLockState(), TVAppleScreenBlanked());
+        // Biometry/passcode state: distinguishes Touch ID grace-period
+        // opens from real passcode-pad entry in the device log.
+        {
+            void *handle = dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_LAZY);
+            Class laContext = handle ? NSClassFromString(@"LAContext") : Nil;
+            if (laContext) {
+                id ctx = [[laContext alloc] init];
+                NSError *err = nil;
+                // LAPolicyDeviceOwnerAuthenticationWithBiometrics = 1
+                BOOL bio = [ctx canEvaluatePolicy:1 error:&err];
+                TVLog(@"[apple] priming: biometry canEvaluate=%d errorCode=%ld",
+                      bio, err ? (long)err.code : 0L);
+            }
+        }
     } else {
         gen.keepAliveInterval = 0;
         [gen releaseEveryKeys];

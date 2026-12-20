@@ -708,19 +708,16 @@ func (s *ServerSession) stopMedia() {""",
 ])
 print("[build-apple] media preemption patch applied", file=sys.stderr)
 
-# Silent audio leg only when unlocked: macOS ScreenSharing never sent
-# its media offer with audio=0 in the ports message (2026-12-20 log),
-# while OSS's own iOS server always announces both legs. The leg is
-# silent (no audio transmission; user scope excludes audio), and while
-# locked it stays disabled so the unlocking session is apple.11-shaped;
-# it returns on the next, unlocked session.
+# Silent audio leg always announced, including while locked:
+# macOS ScreenSharing never sent its media offer with audio=0 in the
+# ports message (2026-12-20 log), and apple.31's locked-session
+# audio=0 likely kept Mac from offering at all (2026-12-21 result).
+# The leg is silent (OpenAudio source blocks, zero packets; no audio
+# transmission), so announcing it changes negotiation shape only.
 patch("internal/rfb/server_session.go", [(
     "\tconfig := s.server.options.Media\n",
     "\tconfig := s.server.options.Media\n"
-    "\tif s.server.handlerLocked() && !config.DisableAudioLeg {\n"
-    "\t\tconfig.DisableAudioLeg = true\n"
-    "\t\ts.logger.Info(\"media stream: device locked, audio leg disabled for this session (apple.11 session shape)\")\n"
-    "\t}\n",
+    "\ts.logger.Info(\"media stream: announcing silent audio leg\", \"locked\", s.server.handlerLocked(), \"disableAudioLeg\", config.DisableAudioLeg)\n",
 )])
 
 # Negotiation logging + activity tracking in the media layer, and audio
