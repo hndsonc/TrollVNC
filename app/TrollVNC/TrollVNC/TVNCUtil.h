@@ -16,7 +16,11 @@
 */
 
 #import <Foundation/Foundation.h>
+#import <errno.h>
+#import <signal.h>
+#import <string.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 #define TVNC_NOTIFY_PREFS_CHANGED "com.82flex.trollvnc.prefs-changed"
 
@@ -76,16 +80,98 @@ NS_INLINE void TVNCEnumerateProcesses(void (^enumerator)(pid_t pid, NSString *ex
     free(procInfo);
 }
 
-NS_INLINE void TVNCRestartVNCService(void) {
-    // Try to terminate trollvncserver; launchd should respawn it if configured.
+// [apple-mode] Verified restart: the server reads prefs only at
+// process start, so a silently missed kill leaves stale settings
+// (including the auto-unlock passcode) in memory indefinitely.
+// Synchronize prefs first, check kill() results, then poll for a
+// respawned pid and report the outcome instead of assuming success.
+NS_INLINE NSArray<NSNumber *> *TVNCFindVNCServicePIDs(void) {
+    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
     TVNCEnumerateProcesses(^(pid_t pid, NSString *executablePath, BOOL *stop) {
-        if ([executablePath.lastPathComponent isEqualToString:@"trollvncserver"]) {
-            int rc = kill(pid, SIGTERM);
-            if (rc == 0) {
-#ifdef THEBOOTSTRAP
-                [UIApplication.sharedApplication setApplicationIconBadgeNumber:0];
-#endif
-            }
+        if ([executablePath.lastPathComponent isEqualToString:@"trollvncserver"])
+            [pids addObject:@(pid)];
+    });
+    return pids;
+}
+
+typedef void (^TVNCRestartCompletion)(BOOL success, NSString *message);
+
+NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
+    CFPreferencesAppSynchronize(CFSTR("com.82flex.trollvnc"));
+    NSArray<NSNumber *> *before = TVNCFindVNCServicePIDs();
+    NSLog(@"[TrollVNC] restart: prefs synchronized, trollvncserver pids before=%@", before);
+    if (before.count == 0) {
+        if (completion)
+            completion(NO, @"trollvncserver process not found; nothing was restarted, "
+                           @"so the new settings have not been applied.");
+        return;
+    }
+    NSMutableArray<NSString *> *killErrors = [NSMutableArray array];
+    BOOL anyKilled = NO;
+    for (NSNumber *pidNumber in before) {
+        pid_t pid = pidNumber.intValue;
+        if (kill(pid, SIGTERM) == 0) {
+            anyKilled = YES;
+            NSLog(@"[TrollVNC] restart: sent SIGTERM to trollvncserver pid %d", pid);
+        } else {
+            [killErrors addObject:[NSString stringWithFormat:@"pid %d: %s", pid, strerror(errno)]];
+            NSLog(@"[TrollVNC] restart: kill(%d, SIGTERM) failed: %s", pid, strerror(errno));
         }
+    }
+    if (!anyKilled) {
+        if (completion)
+            completion(NO, [NSString stringWithFormat:@"Could not stop trollvncserver (%@). "
+                                                       @"The new settings have not been applied.",
+                                                       [killErrors componentsJoinedByString:@", "]]);
+        return;
+    }
+#ifdef THEBOOTSTRAP
+    [UIApplication.sharedApplication setApplicationIconBadgeNumber:0];
+#endif
+    NSSet<NSNumber *> *beforeSet = [NSSet setWithArray:before];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15.0];
+        NSNumber *newPid = nil;
+        while ([deadline timeIntervalSinceNow] > 0) {
+            for (NSNumber *pid in TVNCFindVNCServicePIDs()) {
+                if (![beforeSet containsObject:pid]) {
+                    newPid = pid;
+                    break;
+                }
+            }
+            if (newPid)
+                break;
+            usleep(250 * 1000);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (newPid) {
+                NSLog(@"[TrollVNC] restart: verified respawn %@ -> %@", before, newPid);
+                if (completion)
+                    completion(YES, [NSString stringWithFormat:@"VNC service restarted (pid %@ \u2192 %@). "
+                                                                @"New settings are now in effect.",
+                                                                [before componentsJoinedByString:@", "], newPid]);
+            } else {
+                NSArray<NSNumber *> *after = TVNCFindVNCServicePIDs();
+                BOOL oldAlive = NO;
+                for (NSNumber *pid in after)
+                    if ([beforeSet containsObject:pid])
+                        oldAlive = YES;
+                NSLog(@"[TrollVNC] restart: no respawn within 15s, pids after=%@", after);
+                if (completion)
+                    completion(NO, oldAlive ? @"Sent SIGTERM but trollvncserver is still running after "
+                                              @"15 seconds; the new settings may not have been applied."
+                                            : @"trollvncserver exited but no new process appeared within "
+                                              @"15 seconds; check that the service is enabled.");
+            }
+        });
+    });
+}
+
+// Compatibility wrapper (Control Center module): verified restart,
+// outcome logged; the settings app uses the completion variant to
+// show a result alert.
+NS_INLINE void TVNCRestartVNCService(void) {
+    TVNCRestartVNCServiceVerified(^(BOOL success, NSString *message) {
+        NSLog(@"[TrollVNC] restart %@: %@", success ? @"succeeded" : @"FAILED", message);
     });
 }

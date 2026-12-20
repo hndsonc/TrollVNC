@@ -527,10 +527,24 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
     [alert addAction:[UIAlertAction actionWithTitle:restart
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *_Nonnull action) {
-                                                TVNCRestartVNCService();
-                                                [weakSelf.notificationGenerator
-                                                    notificationOccurred:UINotificationFeedbackTypeSuccess];
+                                                // [apple-mode] Verified restart: report the
+                                                // actual outcome instead of assuming success.
                                                 [weakSelf.view endEditing:YES];
+                                                TVNCRestartVNCServiceVerified(^(BOOL success, NSString *message) {
+                                                    [weakSelf.notificationGenerator
+                                                        notificationOccurred:success
+                                                                                 ? UINotificationFeedbackTypeSuccess
+                                                                                 : UINotificationFeedbackTypeError];
+                                                    UIAlertController *result = [UIAlertController
+                                                        alertControllerWithTitle:success ? @"Service Restarted"
+                                                                                         : @"Restart Failed"
+                                                                         message:message
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+                                                    [result addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                                                               style:UIAlertActionStyleDefault
+                                                                                             handler:nil]];
+                                                    [weakSelf presentViewController:result animated:YES completion:nil];
+                                                });
                                             }]];
 
     [self presentViewController:alert animated:YES completion:nil];
