@@ -26,7 +26,7 @@ OSS_TAG="${OSS_TAG:-v1.0.3}"
 OSS_REPO="https://github.com/nekohasekai/open-screen-sharing.git"
 GO="${GO:-go}"
 
-log() { echo "[build-apple] $*"; }
+log() { echo "[build-apple] $*" >&2; }
 
 assemble() {
     local src="$1"
