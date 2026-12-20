@@ -222,3 +222,27 @@
 "Wheel Step (px)" = "滚轮步进（像素）";
 
 "Wheel Tuning" = "滚轮调校";
+
+/* [apple-mode] High Performance Screen Sharing */
+"High Performance Screen Sharing" = "高性能模式";
+
+"High Performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these." = "高性能屏幕共享（macOS 屏幕共享 / Open Screen Sharing），使用独立端口，与经典 VNC 并存。需要填写下方密码，或使用上方完全访问密码。修改后请重启服务。";
+
+"High Performance" = "高性能模式";
+
+"High Performance Port" = "高性能端口";
+
+"Username" = "用户名";
+
+"Password" = "密码";
+
+"Defaults to full-access password" = "默认使用完全访问密码";
+
+"When a viewer connects while the device is locked, wake it and enter the passcode automatically. The passcode is stored only on this device in TrollVNC preferences. Numeric passcodes only. Does not work after a reboot before the first manual unlock." = "当设备处于锁定状态时有查看器连接，自动唤醒设备并输入锁屏密码。锁屏密码仅保存在本机的 TrollVNC 偏好设置中。仅支持数字锁屏密码。设备重启后首次手动解锁前无法使用。";
+
+"Auto Unlock" = "自动解锁";
+
+"Device Passcode" = "设备锁屏密码";
+
+"Numeric passcode" = "数字锁屏密码";
+

@@ -96,14 +96,20 @@ NS_INLINE NSArray<NSNumber *> *TVNCFindVNCServicePIDs(void) {
 
 typedef void (^TVNCRestartCompletion)(BOOL success, NSString *message);
 
-NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
+// [apple-mode] bundle localizes the completion messages (Localizable
+// table); pass nil to fall back to the main bundle (log-only callers).
+NS_INLINE void TVNCRestartVNCServiceVerified(NSBundle *bundle, TVNCRestartCompletion completion) {
+    if (!bundle)
+        bundle = [NSBundle mainBundle];
     CFPreferencesAppSynchronize(CFSTR("com.82flex.trollvnc"));
     NSArray<NSNumber *> *before = TVNCFindVNCServicePIDs();
     NSLog(@"[TrollVNC] restart: prefs synchronized, trollvncserver pids before=%@", before);
     if (before.count == 0) {
         if (completion)
-            completion(NO, @"trollvncserver process not found; nothing was restarted, "
-                           @"so the new settings have not been applied.");
+            completion(NO, NSLocalizedStringFromTableInBundle(
+                               @"trollvncserver process not found; nothing was restarted, so the new "
+                               @"settings have not been applied.",
+                               @"Localizable", bundle, nil));
         return;
     }
     NSMutableArray<NSString *> *killErrors = [NSMutableArray array];
@@ -120,8 +126,10 @@ NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
     }
     if (!anyKilled) {
         if (completion)
-            completion(NO, [NSString stringWithFormat:@"Could not stop trollvncserver (%@). "
-                                                       @"The new settings have not been applied.",
+            completion(NO, [NSString stringWithFormat:NSLocalizedStringFromTableInBundle(
+                                                           @"Could not stop trollvncserver (%@). The new settings "
+                                                           @"have not been applied.",
+                                                           @"Localizable", bundle, nil),
                                                        [killErrors componentsJoinedByString:@", "]]);
         return;
     }
@@ -147,8 +155,10 @@ NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
             if (newPid) {
                 NSLog(@"[TrollVNC] restart: verified respawn %@ -> %@", before, newPid);
                 if (completion)
-                    completion(YES, [NSString stringWithFormat:@"VNC service restarted (pid %@ \u2192 %@). "
-                                                                @"New settings are now in effect.",
+                    completion(YES, [NSString stringWithFormat:NSLocalizedStringFromTableInBundle(
+                                                                   @"VNC service restarted (pid %@ → %@). New settings "
+                                                                   @"are now in effect.",
+                                                                   @"Localizable", bundle, nil),
                                                                 [before componentsJoinedByString:@", "], newPid]);
             } else {
                 NSArray<NSNumber *> *after = TVNCFindVNCServicePIDs();
@@ -158,10 +168,14 @@ NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
                         oldAlive = YES;
                 NSLog(@"[TrollVNC] restart: no respawn within 15s, pids after=%@", after);
                 if (completion)
-                    completion(NO, oldAlive ? @"Sent SIGTERM but trollvncserver is still running after "
-                                              @"15 seconds; the new settings may not have been applied."
-                                            : @"trollvncserver exited but no new process appeared within "
-                                              @"15 seconds; check that the service is enabled.");
+                    completion(NO, oldAlive ? NSLocalizedStringFromTableInBundle(
+                                                  @"Sent SIGTERM but trollvncserver is still running after 15 "
+                                                  @"seconds; the new settings may not have been applied.",
+                                                  @"Localizable", bundle, nil)
+                                            : NSLocalizedStringFromTableInBundle(
+                                                  @"trollvncserver exited but no new process appeared within 15 "
+                                                  @"seconds; check that the service is enabled.",
+                                                  @"Localizable", bundle, nil));
             }
         });
     });
@@ -171,7 +185,7 @@ NS_INLINE void TVNCRestartVNCServiceVerified(TVNCRestartCompletion completion) {
 // outcome logged; the settings app uses the completion variant to
 // show a result alert.
 NS_INLINE void TVNCRestartVNCService(void) {
-    TVNCRestartVNCServiceVerified(^(BOOL success, NSString *message) {
+    TVNCRestartVNCServiceVerified(nil, ^(BOOL success, NSString *message) {
         NSLog(@"[TrollVNC] restart %@: %@", success ? @"succeeded" : @"FAILED", message);
     });
 }

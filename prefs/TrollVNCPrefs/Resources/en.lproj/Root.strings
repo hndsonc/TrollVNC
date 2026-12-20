@@ -223,3 +223,27 @@
 
 
 "To unblock previously blocked clients, restart the VNC service. The temporary block list is cleared on service restart." = "";
+
+/* [apple-mode] High Performance Screen Sharing */
+"High Performance Screen Sharing" = "High Performance Screen Sharing";
+
+"High Performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these." = "High Performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these.";
+
+"High Performance" = "High Performance";
+
+"High Performance Port" = "High Performance Port";
+
+"Username" = "Username";
+
+"Password" = "Password";
+
+"Defaults to full-access password" = "Defaults to full-access password";
+
+"When a viewer connects while the device is locked, wake it and enter the passcode automatically. The passcode is stored only on this device in TrollVNC preferences. Numeric passcodes only. Does not work after a reboot before the first manual unlock." = "When a viewer connects while the device is locked, wake it and enter the passcode automatically. The passcode is stored only on this device in TrollVNC preferences. Numeric passcodes only. Does not work after a reboot before the first manual unlock.";
+
+"Auto Unlock" = "Auto Unlock";
+
+"Device Passcode" = "Device Passcode";
+
+"Numeric passcode" = "Numeric passcode";
+

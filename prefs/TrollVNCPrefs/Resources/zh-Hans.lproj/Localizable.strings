@@ -180,3 +180,19 @@
 
 /* No comment provided by engineer. */
 "You need to generate a self-signed CA certificate first before exporting it." = "你需要先生成自签名 CA 证书，然后才能导出它。";
+
+/* [apple-mode] High Performance Screen Sharing */
+"Service Restarted" = "服务已重启";
+
+"Restart Failed" = "重启失败";
+
+"trollvncserver process not found; nothing was restarted, so the new settings have not been applied." = "未找到 trollvncserver 进程；没有重启任何服务，新设置尚未生效。";
+
+"Could not stop trollvncserver (%@). The new settings have not been applied." = "无法停止 trollvncserver（%@）。新设置尚未生效。";
+
+"VNC service restarted (pid %@ → %@). New settings are now in effect." = "VNC 服务已重启（pid %@ → %@）。新设置现已生效。";
+
+"Sent SIGTERM but trollvncserver is still running after 15 seconds; the new settings may not have been applied." = "已发送 SIGTERM，但 trollvncserver 在 15 秒后仍在运行；新设置可能尚未生效。";
+
+"trollvncserver exited but no new process appeared within 15 seconds; check that the service is enabled." = "trollvncserver 已退出，但 15 秒内没有出现新进程；请检查服务是否已启用。";
+

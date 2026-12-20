@@ -180,3 +180,19 @@
 
 /* No comment provided by engineer. */
 "You need to generate a self-signed CA certificate first before exporting it." = "You need to generate a self-signed CA certificate first before exporting it.";
+
+/* [apple-mode] High Performance Screen Sharing */
+"Service Restarted" = "Service Restarted";
+
+"Restart Failed" = "Restart Failed";
+
+"trollvncserver process not found; nothing was restarted, so the new settings have not been applied." = "trollvncserver process not found; nothing was restarted, so the new settings have not been applied.";
+
+"Could not stop trollvncserver (%@). The new settings have not been applied." = "Could not stop trollvncserver (%@). The new settings have not been applied.";
+
+"VNC service restarted (pid %@ → %@). New settings are now in effect." = "VNC service restarted (pid %@ → %@). New settings are now in effect.";
+
+"Sent SIGTERM but trollvncserver is still running after 15 seconds; the new settings may not have been applied." = "Sent SIGTERM but trollvncserver is still running after 15 seconds; the new settings may not have been applied.";
+
+"trollvncserver exited but no new process appeared within 15 seconds; check that the service is enabled." = "trollvncserver exited but no new process appeared within 15 seconds; check that the service is enabled.";
+

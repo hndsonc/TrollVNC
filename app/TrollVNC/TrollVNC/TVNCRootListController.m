@@ -530,17 +530,24 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
                                                 // [apple-mode] Verified restart: report the
                                                 // actual outcome instead of assuming success.
                                                 [weakSelf.view endEditing:YES];
-                                                TVNCRestartVNCServiceVerified(^(BOOL success, NSString *message) {
+                                                TVNCRestartVNCServiceVerified(weakSelf.bundle, ^(BOOL success, NSString *message) {
                                                     [weakSelf.notificationGenerator
                                                         notificationOccurred:success
                                                                                  ? UINotificationFeedbackTypeSuccess
                                                                                  : UINotificationFeedbackTypeError];
                                                     UIAlertController *result = [UIAlertController
-                                                        alertControllerWithTitle:success ? @"Service Restarted"
-                                                                                         : @"Restart Failed"
+                                                        alertControllerWithTitle:success
+                                                            ? NSLocalizedStringFromTableInBundle(
+                                                                  @"Service Restarted", @"Localizable",
+                                                                  weakSelf.bundle, nil)
+                                                            : NSLocalizedStringFromTableInBundle(
+                                                                  @"Restart Failed", @"Localizable",
+                                                                  weakSelf.bundle, nil)
                                                                          message:message
                                                                   preferredStyle:UIAlertControllerStyleAlert];
-                                                    [result addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                    [result addAction:[UIAlertAction
+                                                        actionWithTitle:NSLocalizedStringFromTableInBundle(
+                                                                            @"OK", @"Localizable", weakSelf.bundle, nil)
                                                                                                style:UIAlertActionStyleDefault
                                                                                              handler:nil]];
                                                     [weakSelf presentViewController:result animated:YES completion:nil];
