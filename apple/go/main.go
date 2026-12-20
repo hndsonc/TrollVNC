@@ -196,6 +196,17 @@ type handler bridge
 
 func (h *handler) b() *bridge { return (*bridge)(h) }
 
+// DeviceLocked lets the generated server defer new negotiation
+// messages (accessibility broadcasts, virtual-display settle) until
+// auto-unlock completes, keeping the locked session apple.11-shaped.
+func (h *handler) DeviceLocked() bool {
+	b := h.b()
+	b.mu.Lock()
+	cb := b.callbacks
+	b.mu.Unlock()
+	return C.tv_call_lock_state(cb) == 1
+}
+
 func (h *handler) Screen() rfb.ServerScreen {
 	b := h.b()
 	b.mu.Lock()
