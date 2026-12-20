@@ -2,7 +2,8 @@
  Apple high-performance mode bridge for TrollVNC (apple-mode branch).
 
  Objective-C++ side of apple/bridge.h: owns ScreenCapturer frames, the
- VideoToolbox HEVC encoder, STHIDEventGenerator input mapping, clipboard,
+ VideoToolbox encoder (HEVC, H.264 fallback), STHIDEventGenerator input
+ mapping, clipboard,
  lock-state detection, wake/auto-unlock and Bonjour advertisement. The Go
  side (apple/go) owns the Apple RFB + mediastream protocol.
 */
@@ -140,6 +141,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 - (void)handleSystemCommand:(uint32_t)command;
 - (void)sessionChanged:(BOOL)started count:(int)count;
 - (void)wakeAndUnlock;
+- (void)performWakeAndUnlock;
+- (BOOL)isHomeButtonDevice;
+- (CGPoint)passcodePadPointForDigit:(int)digit;
 - (void)encoderOutput:(CMSampleBufferRef)sampleBuffer;
 @end
 
@@ -151,6 +155,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     int _srcHeight;
     double _scale;
     NSString *_model;
+    int _codec; // TVAppleCodecHEVC or TVAppleCodecH264, probed at start
 
     // Video
     VTCompressionSessionRef _encoder;
@@ -255,6 +260,27 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         return;
     }
 
+    // Decide the codec before negotiation: A9 and older have no HEVC
+    // encoder (VTCompressionSessionCreate fails with -12908), so probe once
+    // at screen size and fall back to H.264 for the whole server.
+    _codec = TVAppleCodecHEVC;
+    {
+        VTCompressionSessionRef probe = NULL;
+        OSStatus probeStatus = VTCompressionSessionCreate(kCFAllocatorDefault, _srcWidth & ~1, _srcHeight & ~1,
+                                                          kCMVideoCodecType_HEVC, NULL, NULL, NULL,
+                                                          TVAppleEncoderOutput, (__bridge void *)self, &probe);
+        if (probeStatus == noErr && probe) {
+            VTCompressionSessionInvalidate(probe);
+            CFRelease(probe);
+            NSLog(@"[apple] HEVC encoder available; using HEVC");
+        } else {
+            _codec = TVAppleCodecH264;
+            NSLog(@"[apple] HEVC encoder unavailable (VTCompressionSessionCreate failed: %d); "
+                  @"falling back to H.264 for this device",
+                  (int)probeStatus);
+        }
+    }
+
     TVAppleCallbacks callbacks = {};
     callbacks.log = TVAppleLogCallback;
     callbacks.session = TVAppleSessionCallback;
@@ -271,11 +297,11 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     callbacks.wakeAndUnlock = TVAppleWakeUnlockCallback;
     TVAppleSetCallbacks(callbacks);
 
-    NSLog(@"[apple] calling TVAppleStart port=%d user=%@ name=%@ screen=%dx%d@%.0fx model=%@", _port, username, _name,
-          _srcWidth, _srcHeight, _scale, _model);
+    NSLog(@"[apple] calling TVAppleStart port=%d user=%@ name=%@ screen=%dx%d@%.0fx model=%@ codec=%s", _port,
+          username, _name, _srcWidth, _srcHeight, _scale, _model, _codec == TVAppleCodecH264 ? "H.264" : "HEVC");
     int result = TVAppleStart(_port, (char *)_name.UTF8String, (char *)username.UTF8String,
                               (char *)(password.UTF8String ?: ""), noAuth ? 1 : 0, _srcWidth, _srcHeight, _scale,
-                              (char *)_model.UTF8String);
+                              (char *)_model.UTF8String, _codec);
     if (result != 0) {
         TVLog(@"[apple] TVAppleStart failed: %d", result);
         return;
@@ -283,8 +309,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     _started = YES;
     [self publishBonjour];
     [self hookClipboard];
-    TVLog(@"[apple] started on port %d (%dx%d@%.0fx, model %@, auto-unlock %@)", _port, _srcWidth, _srcHeight, _scale,
-          _model, _autoUnlockEnabled ? @"on" : @"off");
+    TVLog(@"[apple] started on port %d (%dx%d@%.0fx, model %@, codec %s, auto-unlock %@)", _port, _srcWidth,
+          _srcHeight, _scale, _model, _codec == TVAppleCodecH264 ? "H.264" : "HEVC",
+          _autoUnlockEnabled ? @"on" : @"off");
 }
 
 - (void)stop {
@@ -329,7 +356,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     };
 }
 
-#pragma mark Video (capture + HEVC encode)
+#pragma mark Video (capture + VideoToolbox encode)
 
 - (void)startVideoWithWidth:(int)width height:(int)height fps:(int)fps maxBitrate:(int64_t)maxBitrate {
     dispatch_async(_encodeQueue, ^{
@@ -382,7 +409,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 }
 
 - (BOOL)createEncoderWithFps:(int)fps maxBitrate:(int64_t)maxBitrate {
-    // HEVC needs even dimensions; native iPhone/iPad sizes already are.
+    // Both codecs need even dimensions; native iPhone/iPad sizes already are.
     _encoderWidth = _srcWidth & ~1;
     _encoderHeight = _srcHeight & ~1;
 
@@ -405,18 +432,33 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
         IOSurfaceAcceleratorCreate(kCFAllocatorDefault, NULL, &_accelerator);
     }
 
+    BOOL h264 = _codec == TVAppleCodecH264;
     OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, _encoderWidth, _encoderHeight,
-                                                 kCMVideoCodecType_HEVC, NULL, NULL, NULL,
-                                                 TVAppleEncoderOutput, (__bridge void *)self, &_encoder);
+                                                 h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC, NULL, NULL,
+                                                 NULL, TVAppleEncoderOutput, (__bridge void *)self, &_encoder);
     if (status != noErr || !_encoder) {
-        TVLog(@"[apple] VTCompressionSessionCreate HEVC failed: %d", (int)status);
+        TVLog(@"[apple] VTCompressionSessionCreate %s failed: %d", h264 ? "H.264" : "HEVC", (int)status);
         return NO;
     }
 
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
-                         kVTProfileLevel_HEVC_Main_AutoLevel);
+    if (h264) {
+        OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
+                                                      kVTProfileLevel_H264_High_AutoLevel);
+        if (profileStatus != noErr) {
+            TVLog(@"[apple] H.264 High profile set failed: %d; trying Main", (int)profileStatus);
+            profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
+                                                 kVTProfileLevel_H264_Main_AutoLevel);
+            if (profileStatus != noErr)
+                TVLog(@"[apple] H.264 Main profile set failed: %d; keeping encoder default", (int)profileStatus);
+        }
+    } else {
+        OSStatus profileStatus = VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ProfileLevel,
+                                                      kVTProfileLevel_HEVC_Main_AutoLevel);
+        if (profileStatus != noErr)
+            TVLog(@"[apple] HEVC Main profile set failed: %d; keeping encoder default", (int)profileStatus);
+    }
     VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_ExpectedFrameRate,
                          (__bridge CFTypeRef)@(fps > 0 ? fps : 60));
     // Keyframes on demand (PLI / new viewer); periodic IDR every 10 s as a
@@ -518,15 +560,22 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 
     NSMutableData *au = [NSMutableData data];
     if (keyframe) {
-        // Prepend VPS/SPS/PPS (AVCC length-prefixed) from the format description.
+        // Prepend parameter sets (AVCC length-prefixed) from the format
+        // description: VPS/SPS/PPS for HEVC, SPS/PPS for H.264.
         CMVideoFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sampleBuffer);
         size_t parameterSetCount = 0;
-        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &parameterSetCount, NULL);
+        if (_codec == TVAppleCodecH264)
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &parameterSetCount, NULL);
+        else
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &parameterSetCount, NULL);
         for (size_t i = 0; i < parameterSetCount; i++) {
             const uint8_t *data = NULL;
             size_t size = 0;
-            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &data, &size, NULL, NULL) == noErr &&
-                data && size > 0) {
+            OSStatus psStatus =
+                _codec == TVAppleCodecH264
+                    ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &data, &size, NULL, NULL)
+                    : CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &data, &size, NULL, NULL);
+            if (psStatus == noErr && data && size > 0) {
                 uint32_t length = OSSwapHostToBigInt32((uint32_t)size);
                 [au appendBytes:&length length:4];
                 [au appendBytes:data length:size];
@@ -801,30 +850,48 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
             return;
         }
 
+        BOOL homeButton = [self isHomeButtonDevice];
+        TVLog(@"[apple] unlock: %@ device, revealing passcode pad", homeButton ? @"Home-button" : @"Face ID/iPad");
         for (int attempt = 0; attempt < 2 && TVAppleLockState() == 1; attempt++) {
-            // Swipe up from the bottom edge to reveal the passcode pad.
-            // (On Touch ID devices the first swipe/home press may instead
-            // trigger Touch ID; the pad appears after a second swipe.)
-            CGPoint from = CGPointMake(_srcWidth / 2.0, _srcHeight - 4);
-            CGPoint to = CGPointMake(_srcWidth / 2.0, _srcHeight * 0.45);
-            [gen dragLinearWithStartPoint:from endPoint:to duration:0.35];
-            usleep(600000);
+            if (homeButton) {
+                // Home-button (Touch ID) devices: Home wakes / shows the
+                // lock screen, a second press reveals the passcode pad
+                // (the first may just trigger Touch ID). No swipe-up.
+                TVLog(@"[apple] unlock: home press (attempt %d)", attempt + 1);
+                [gen menuPress];
+                usleep(600000);
+                if (TVAppleLockState() != 1)
+                    break;
+                TVLog(@"[apple] unlock: home press again for passcode pad");
+                [gen menuPress];
+                usleep(600000);
+            } else {
+                // Swipe up from the bottom edge to reveal the passcode pad.
+                TVLog(@"[apple] unlock: swipe up (attempt %d)", attempt + 1);
+                CGPoint from = CGPointMake(_srcWidth / 2.0, _srcHeight - 4);
+                CGPoint to = CGPointMake(_srcWidth / 2.0, _srcHeight * 0.45);
+                [gen dragLinearWithStartPoint:from endPoint:to duration:0.35];
+                usleep(600000);
+            }
             if (TVAppleLockState() != 1)
                 break;
+            TVLog(@"[apple] unlock: tapping passcode (%lu digits)", (unsigned long)_autoUnlockPasscode.length);
             for (NSUInteger i = 0; i < _autoUnlockPasscode.length; i++) {
                 unichar ch = [_autoUnlockPasscode characterAtIndex:i];
                 CGPoint pt = [self passcodePadPointForDigit:(ch - '0')];
-                [gen tap:pt];
+                // Not [gen tap:]: upstream tap: passes delayBetweenTaps:0
+                // into _sendTaps:... which asserts delay > 0 and crashes.
+                [gen sendTaps:1 location:pt numberOfTouches:1 delayBetweenTaps:0.01];
                 usleep(180000);
             }
             usleep(800000);
         }
         if (TVAppleLockState() == 1) {
             _unlockFailures++;
-            TVLog(@"[apple] auto-unlock failed (%d consecutive)", _unlockFailures);
+            TVLog(@"[apple] unlock: result still locked (failed, %d consecutive)", _unlockFailures);
         } else {
             _unlockFailures = 0;
-            TVLog(@"[apple] auto-unlock succeeded");
+            TVLog(@"[apple] unlock: result unlocked");
             [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
         }
     } @finally {
@@ -834,6 +901,14 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
     }
 }
 
+// Home-button (Touch ID) iPhones: 4" SE (568pt), 4.7" (667pt), 5.5"
+// (736pt) — all <= 736pt tall, vs 812pt+ for Face ID models.
+- (BOOL)isHomeButtonDevice {
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
+        return NO;
+    return _srcHeight / _scale <= 736;
+}
+
 // Passcode pad geometry in device pixels. Layout constants are in points
 // and can be calibrated via prefs (AutoUnlockPadBottomInset,
 // AutoUnlockPadRowPitch, AutoUnlockPadColPitch) without rebuilding.
@@ -841,12 +916,15 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
     NSDictionary *prefs = TVApplePrefs();
     CGSize points = CGSizeMake(_srcWidth / _scale, _srcHeight / _scale);
     BOOL isPad = [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
-    BOOL homeButton = !isPad && points.height <= 736; // 4.7"/5.5" Touch ID iPhones
+    BOOL homeButton = [self isHomeButtonDevice];
+    // 4" SE (320x568pt): tighter pad than 4.7"/5.5" — bottom (0) row
+    // ~426pt, top row ~162pt, columns at 160 +/- 71pt.
+    BOOL smallPhone = homeButton && points.height <= 568;
 
     double colPitch = [prefs[@"AutoUnlockPadColPitch"] doubleValue] ?: (isPad ? 110 : points.width * 0.223);
-    double rowPitch = [prefs[@"AutoUnlockPadRowPitch"] doubleValue] ?: 95;
+    double rowPitch = [prefs[@"AutoUnlockPadRowPitch"] doubleValue] ?: (smallPhone ? 88 : 95);
     double bottomInset = [prefs[@"AutoUnlockPadBottomInset"] doubleValue]
-                             ?: (isPad ? points.height / 2 - 140 : (homeButton ? 150 : 190));
+                             ?: (isPad ? points.height / 2 - 140 : (smallPhone ? 142 : (homeButton ? 150 : 190)));
 
     int row, col;
     if (digit == 0) {

@@ -4,7 +4,7 @@
 // v1.0.3 (internal/rfb, fetched at build time by apple/build-apple.sh into
 // apple/gen/oss, GPLv3) and adapts it to TrollVNC's local capture/HID via
 // the C ABI in apple/bridge.h. The Objective-C++ side (apple/bridge.mm)
-// owns ScreenCapturer, the VideoToolbox HEVC encoder, STHIDEventGenerator,
+// owns ScreenCapturer, the VideoToolbox encoder (HEVC, H.264 fallback), STHIDEventGenerator,
 // clipboard, lock state and auto-unlock.
 package main
 
@@ -33,6 +33,7 @@ type bridge struct {
 	server    *rfb.Server
 	listener  net.Listener
 	screen    rfb.ServerScreen
+	codec     media.Codec // selected at start: HEVC, or H.264 fallback
 	sessions  map[*rfb.ServerSession]struct{}
 	video     *videoFeed
 	input     *inputMapper
@@ -58,12 +59,13 @@ func TVAppleSetCallbacks(cb C.TVAppleCallbacks) {
 }
 
 //export TVAppleStart
-func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, width, height C.int, scale C.double, model *C.char) C.int {
+func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, width, height C.int, scale C.double, model *C.char, codec C.int) C.int {
 	return C.int(startApple(int(port), C.GoString(name), C.GoString(username), C.GoString(password),
-		noAuth != 0, int(width), int(height), float64(scale), C.GoString(model)))
+		noAuth != 0, int(width), int(height), float64(scale), C.GoString(model), int(codec)))
 }
 
-func startApple(port int, name, username, password string, noAuth bool, width, height int, scale float64, model string) int {
+// codec values mirror TVAppleCodec* in bridge.h.
+func startApple(port int, name, username, password string, noAuth bool, width, height int, scale float64, model string, codec int) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.server != nil {
@@ -77,6 +79,10 @@ func startApple(port int, name, username, password string, noAuth bool, width, h
 	}
 	if g.screen.Scale <= 0 {
 		g.screen.Scale = 2
+	}
+	g.codec = media.CodecHEVC
+	if codec == 1 { // TVAppleCodecH264: no HEVC encoder on this device
+		g.codec = media.CodecH264
 	}
 	g.video = newVideoFeed(g)
 	g.input = newInputMapper(g)
@@ -118,8 +124,8 @@ func startApple(port int, name, username, password string, noAuth bool, width, h
 		err := server.Serve(listener)
 		g.logf("serve ended: %v", err)
 	}()
-	g.logf("Apple RFB server listening on tcp/%d (mediastream udp/%d), screen %dx%d@%.0fx model %s",
-		port, port+1, g.screen.Width, g.screen.Height, g.screen.Scale, g.screen.Model)
+	g.logf("Apple RFB server listening on tcp/%d (mediastream udp/%d), screen %dx%d@%.0fx model %s codec %s",
+		port, port+1, g.screen.Width, g.screen.Height, g.screen.Scale, g.screen.Model, g.codec)
 	return 0
 }
 

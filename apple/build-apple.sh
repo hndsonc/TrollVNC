@@ -48,6 +48,53 @@ assemble() {
         rm -f "$OSS_DIR/internal/gss/"*.bak
     fi
 
+    # H.264 fallback for devices without an HEVC encoder (A9 and older):
+    # upstream's server negotiation hardcodes HEVC. Add a Codec field to
+    # ServerVideoInfo and select payload type / feature string / parameter
+    # sets by it in answerVideoBlob. The H.264 feature string mirrors the
+    # HEVC short form with featureListH264's POS:0 / SW:4 (offer.go).
+    # Every replacement is asserted: if upstream changes shape, fail loudly
+    # here instead of silently shipping an HEVC-only answer.
+    python3 - "$OSS_DIR" <<'PYEOF'
+import pathlib, sys
+oss = pathlib.Path(sys.argv[1])
+
+def patch(rel, pairs):
+    path = oss / rel
+    text = path.read_text()
+    for old, new in pairs:
+        count = text.count(old)
+        assert count == 1, f"{rel}: pattern found {count}x (want 1): {old!r}"
+        text = text.replace(old, new)
+    path.write_text(text)
+
+patch("internal/rfb/media/server_source.go", [(
+    "\tPixelFormat   PixelFormats\n\tTilesPerFrame int\n}",
+    "\tPixelFormat   PixelFormats\n\tTilesPerFrame int\n\tCodec         Codec // zero value = HEVC (upstream default)\n}",
+)])
+
+patch("internal/rfb/media/server_negotiation.go", [
+    (
+        '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n',
+        '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n'
+        '\tanswerFeatureStringH264    = "FLS;POS:0;EOD:1;SW:4"\n',
+    ),
+    (
+        "\tpayload.addUint(1, payloadTypeHEVC)\n",
+        "\tpayloadType, featureString, parameterSets := uint64(payloadTypeHEVC), answerFeatureString, uint64(parameterSetsHEVC)\n"
+        "\tif info.Codec == CodecH264 {\n"
+        "\t\tpayloadType, featureString, parameterSets = payloadTypeH264, answerFeatureStringH264, parameterSetsH264\n"
+        "\t}\n"
+        "\tpayload.addUint(1, payloadType)\n",
+    ),
+    (
+        "\tpayload.addBytes(3, []byte(answerFeatureString))\n\tpayload.addUint(4, parameterSetsHEVC)\n",
+        "\tpayload.addBytes(3, []byte(featureString))\n\tpayload.addUint(4, parameterSets)\n",
+    ),
+])
+print("[build-apple] H.264 negotiation patch applied", file=sys.stderr)
+PYEOF
+
     # Host-verification only: media/socket.go uses syscall.SO_REUSEPORT,
     # which Go's syscall package only defines on darwin. On Linux the value
     # is 15; patch the generated copy so `go vet`/`go test` run on Linux.

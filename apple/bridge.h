@@ -36,6 +36,14 @@ typedef struct {
     double y;
 } TVAppleTouch;
 
+/* Video codec selected at server start (before mediastream negotiation).
+   HEVC is preferred; devices without an HEVC encoder (A9 and older, where
+   VTCompressionSessionCreate HEVC fails with -12908) fall back to H.264. */
+enum {
+    TVAppleCodecHEVC = 0,
+    TVAppleCodecH264 = 1,
+};
+
 /* System commands (mirrors rfb.SystemCommand values from Open Screen Sharing). */
 enum {
     TVAppleCommandLaunchpad = 0x1008fd00,
@@ -101,14 +109,17 @@ void TVAppleSetCallbacks(TVAppleCallbacks callbacks);
    port: TCP RFB port (UDP mediastream uses port+1 video, port+2 audio).
    username/password may be NULL; noAuth!=0 disables authentication.
    width/height: portrait framebuffer pixels; scale: point scale (2 or 3);
-   model: hardware model identifier, e.g. "iPhone15,2" (may be NULL). */
+   model: hardware model identifier, e.g. "iPhone15,2" (may be NULL);
+   codec: TVAppleCodecHEVC or TVAppleCodecH264, decided by the ObjC side
+   probing the VideoToolbox encoder before the server starts. */
 int TVAppleStart(int port, char *name, char *username, char *password, int noAuth, int width, int height,
-                 double scale, char *model);
+                 double scale, char *model, int codec);
 void TVAppleStop(void);
 
-/* Feed one HEVC access unit from the VideoToolbox encoder.
+/* Feed one access unit (HEVC or H.264, per TVAppleStart's codec) from the
+   VideoToolbox encoder.
    data: AVCC-style length-prefixed NAL units (4-byte big-endian lengths),
-         including VPS/SPS/PPS NALs on keyframes.
+         including VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) NALs on keyframes.
    ptsMicros: presentation timestamp in microseconds (monotonic).
    keyframe: 1 if this access unit is an IDR/keyframe. */
 void TVAppleFeedAccessUnit(uint8_t *data, int length, int64_t ptsMicros, int keyframe);

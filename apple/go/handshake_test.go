@@ -14,7 +14,7 @@ func TestHandshakeSRP(t *testing.T) {
 	// Full startup path (regression: logf used to deadlock on g.mu here).
 	done := make(chan int, 1)
 	go func() {
-		done <- startApple(15900, "iPhone", "admin", "test-password", false, 1170, 2532, 3, "iPhone15,2")
+		done <- startApple(15900, "iPhone", "admin", "test-password", false, 1170, 2532, 3, "iPhone15,2", 0)
 	}()
 	select {
 	case rc := <-done:

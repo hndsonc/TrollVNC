@@ -20,10 +20,11 @@ import (
 
 // The mediastream video clock is 24 kHz (media.videoClockRate in Open
 // Screen Sharing; AVConference negotiates it for screen sharing), not the
-// usual 90 kHz. Payload type 100 is HEVC (media.payloadTypeHEVC).
+// usual 90 kHz. Payload types mirror media.payloadTypeHEVC/H264.
 const (
 	videoClockRate   = 24000
 	payloadTypeHEVC  = 100
+	payloadTypeH264  = 123
 	maxRTPPayload    = 1200 // conservative for Wi-Fi MTU + SRTP overhead
 	packetQueueDepth = 480  // ~8 frames of a busy keyframe; drop beyond this
 )
@@ -52,6 +53,7 @@ func (f *videoFeed) open(request media.ServerVideoRequest, screen rfb.ServerScre
 			FrameRate:     60,
 			PixelFormat:   media.PixelFormat420FullRange,
 			TilesPerFrame: 1, // single band; encoder produces one slice stream
+			Codec:         f.b.codec,
 		},
 		seq:        binary.BigEndian.Uint16(seed[4:6]),
 		packets:    make(chan []byte, packetQueueDepth),
@@ -228,9 +230,11 @@ func (s *videoSource) adaptBitrate(fractionLost uint8) {
 	}
 }
 
-// feed packetizes one AVCC access unit into RTP/HEVC (RFC 7798) packets.
+// feedAU packetizes one AVCC access unit into RTP packets (RFC 7798 for
+// HEVC, RFC 6184 for the H.264 fallback).
 func (s *videoSource) feedAU(au []byte, ptsMicros int64, keyframe bool) {
-	nals := splitAVCC(au)
+	codec := s.info.Codec
+	nals := splitAVCC(au, codec)
 	if len(nals) == 0 {
 		return
 	}
@@ -246,7 +250,12 @@ func (s *videoSource) feedAU(au []byte, ptsMicros int64, keyframe bool) {
 		s.haveBase = true
 	}
 	timestamp := uint32((ptsMicros - s.basePTS) * videoClockRate / 1_000_000)
-	packets := packetizeHEVC(nals, s.info.SSRC, &s.seq, timestamp)
+	var packets [][]byte
+	if codec == media.CodecH264 {
+		packets = packetizeH264(nals, s.info.SSRC, &s.seq, timestamp)
+	} else {
+		packets = packetizeHEVC(nals, s.info.SSRC, &s.seq, timestamp)
+	}
 	s.mu.Unlock()
 
 	// Drop whole non-keyframe AUs when the consumer falls behind; a partial
@@ -272,8 +281,9 @@ func (s *videoSource) feedAU(au []byte, ptsMicros int64, keyframe bool) {
 	}
 }
 
-// splitAVCC splits 4-byte-length-prefixed NAL units, dropping AUDs.
-func splitAVCC(au []byte) [][]byte {
+// splitAVCC splits 4-byte-length-prefixed NAL units, dropping AUDs
+// (HEVC type 35 with a 2-byte header; H.264 type 9 with a 1-byte header).
+func splitAVCC(au []byte, codec media.Codec) [][]byte {
 	var nals [][]byte
 	for len(au) >= 4 {
 		size := int(binary.BigEndian.Uint32(au[:4]))
@@ -283,7 +293,11 @@ func splitAVCC(au []byte) [][]byte {
 		}
 		nal := au[:size]
 		au = au[size:]
-		if len(nal) >= 2 && nalType(nal) != 35 { // 35 = AUD
+		if codec == media.CodecH264 {
+			if len(nal) >= 1 && nal[0]&0x1f != 9 { // 9 = AUD
+				nals = append(nals, nal)
+			}
+		} else if len(nal) >= 2 && nalType(nal) != 35 { // 35 = AUD
 			nals = append(nals, nal)
 		}
 	}
@@ -350,11 +364,77 @@ func packetizeHEVC(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) []
 		}
 	}
 
+	return rtpPackets(payloads, payloadTypeHEVC, ssrc, seq, timestamp)
+}
+
+// packetizeH264 builds RTP packets for one access unit (RFC 6184):
+// STAP-A aggregation for the leading SPS/PPS/SEI when they fit, single-NAL
+// packets for small NALs, FU-A fragmentation for large ones. Marker bit on
+// the last packet of the AU.
+func packetizeH264(nals [][]byte, ssrc uint32, seq *uint16, timestamp uint32) [][]byte {
+	var payloads [][]byte
+
+	// Aggregate leading non-VCL NALs (SEI=6, SPS=7, PPS=8) into one STAP-A
+	// if the whole group fits; otherwise emit them as single packets.
+	lead := 0
+	leadSize := 1 // STAP-A header
+	for lead < len(nals) {
+		if t := nals[lead][0] & 0x1f; t < 6 || t > 8 {
+			break
+		}
+		leadSize += 2 + len(nals[lead])
+		lead++
+	}
+	if lead > 1 && leadSize <= maxRTPPayload {
+		stap := make([]byte, 0, leadSize)
+		// STAP-A header: forbidden bit + nal_ref_idc from the first
+		// aggregated NAL, type 24.
+		stap = append(stap, (nals[0][0]&0xe0)|24)
+		for _, nal := range nals[:lead] {
+			stap = binary.BigEndian.AppendUint16(stap, uint16(len(nal)))
+			stap = append(stap, nal...)
+		}
+		payloads = append(payloads, stap)
+		nals = nals[lead:]
+	}
+
+	for _, nal := range nals {
+		if len(nal) <= maxRTPPayload {
+			payloads = append(payloads, nal)
+			continue
+		}
+		// FU-A: 1-byte FU indicator (type 28) + 1-byte FU header.
+		body := nal[1:]
+		first := true
+		for len(body) > 0 {
+			chunk := min(len(body), maxRTPPayload-2)
+			last := chunk == len(body)
+			fu := make([]byte, 0, chunk+2)
+			fu = append(fu, (nal[0]&0xe0)|28)
+			fuHeader := nal[0] & 0x1f
+			if first {
+				fuHeader |= 0x80
+			}
+			if last {
+				fuHeader |= 0x40
+			}
+			fu = append(fu, fuHeader)
+			fu = append(fu, body[:chunk]...)
+			payloads = append(payloads, fu)
+			body = body[chunk:]
+			first = false
+		}
+	}
+
+	return rtpPackets(payloads, payloadTypeH264, ssrc, seq, timestamp)
+}
+
+func rtpPackets(payloads [][]byte, payloadType byte, ssrc uint32, seq *uint16, timestamp uint32) [][]byte {
 	packets := make([][]byte, 0, len(payloads))
 	for i, payload := range payloads {
 		packet := make([]byte, 12, 12+len(payload))
 		packet[0] = 0x80 // V=2, no padding/extension/CSRC
-		packet[1] = payloadTypeHEVC
+		packet[1] = payloadType
 		if i == len(payloads)-1 {
 			packet[1] |= 0x80 // marker: end of access unit
 		}

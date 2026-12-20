@@ -5,7 +5,8 @@ devices, alongside the existing classic VNC server:
 
 1. **Apple high-performance mode** — macOS ScreenSharing.app and Open Screen
    Sharing clients connect with the Apple RFB + mediastream protocol
-   (HEVC video over SRTP/UDP) instead of classic RFB framebuffer updates.
+   (HEVC video over SRTP/UDP; H.264 fallback, see below) instead of
+   classic RFB framebuffer updates.
 2. **Touch control** — pointer drag, right-button long press, wheel and
    continuous scroll, magnify/rotate pinch gestures, smart-magnify,
    look-up, edge swipes, keyboard and system commands mapped to
@@ -25,12 +26,13 @@ note the UDP ports are independent of classic VNC's TCP 5901).
 macOS ScreenSharing.app / Open Screen Sharing client
         │  Apple RFB (TCP 5900) + mediastream (UDP 5901)
         ▼
-apple/go            Go adapter: rfb.ServerHandler, HEVC RTP packetizer
-                    (RFC 7798, 24 kHz clock), RTCP bitrate adaptation,
+apple/go            Go adapter: rfb.ServerHandler, HEVC/H.264 RTP
+                    packetizer (RFC 7798/6184, 24 kHz clock),
+                    RTCP bitrate adaptation,
                     viewer-event → touch-set translation
         │  C ABI (apple/bridge.h)
         ▼
-apple/bridge.mm     ObjC++: ScreenCapturer frames → VideoToolbox HEVC,
+apple/bridge.mm     ObjC++: ScreenCapturer frames → VideoToolbox encode,
                     STHIDEventGenerator input, clipboard, lock state
                     (com.apple.springboard.lockstate), wake/auto-unlock,
                     Bonjour (_rfb._tcp + _device-info._tcp, model TXT)
@@ -43,8 +45,17 @@ at tag **v1.0.3** (the last release containing the iOS VNC server) at build
 time and copies `internal/{rfb,bgra,gss,outbox}` into `apple/gen/oss`
 (git-ignored). The adapter module path lives under the upstream module tree
 so it may import those `internal` packages. Audio is not sent
-(`media.ErrAudioUnsupported`); video is a single HEVC band
+(`media.ErrAudioUnsupported`); video is a single band
 (`TilesPerFrame = 1`, 4:2:0 full range, 60 fps).
+
+**Codec fallback:** the bridge probes for a VideoToolbox HEVC encoder at
+server start. Devices without one (A9 and older, e.g. iPhone SE 1st gen —
+HEVC session creation fails with `-12908`) automatically use **H.264**
+(High profile, Main if High is rejected) for the whole server; the
+mediastream negotiation answer then advertises payload type 123 instead of
+100. It is still the high-performance mediastream transport, just a
+different codec. The selected codec is logged at startup
+(`[apple] HEVC encoder available` / `falling back to H.264`).
 
 Upstream-file patches are kept minimal and marked `[apple-mode]`:
 `Makefile` (opt-in `APPLE=1`), `src/trollvncserver.mm` (CLI + start call),
@@ -86,7 +97,7 @@ settings. From Open Screen Sharing, add the device as a normal server.
   landscape apps the picture is the portrait frame with rotated content;
   touch coordinates still map correctly to the physical digitizer.
 - **Passcode pad geometry** is approximated per device class (Face ID /
-  Touch ID / iPad) and may need calibration: prefs
+  Touch ID incl. 4" SE / iPad) and may need calibration: prefs
   `AutoUnlockPadBottomInset`, `AutoUnlockPadRowPitch`,
   `AutoUnlockPadColPitch` (points) override the defaults without rebuild.
 - **Audio:** not streamed.
