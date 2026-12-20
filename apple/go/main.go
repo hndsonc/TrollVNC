@@ -1,0 +1,291 @@
+// Command apple is the Go side of TrollVNC's Apple high-performance mode.
+//
+// It embeds the Apple RFB + mediastream server from Open Screen Sharing
+// v1.0.3 (internal/rfb, fetched at build time by apple/build-apple.sh into
+// apple/gen/oss, GPLv3) and adapts it to TrollVNC's local capture/HID via
+// the C ABI in apple/bridge.h. The Objective-C++ side (apple/bridge.mm)
+// owns ScreenCapturer, the VideoToolbox HEVC encoder, STHIDEventGenerator,
+// clipboard, lock state and auto-unlock.
+package main
+
+/*
+#include <stdlib.h>
+#include <string.h>
+#include "../bridge.h"
+*/
+import "C"
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"unsafe"
+
+	"github.com/nekohasekai/open-screen-sharing/internal/rfb"
+	"github.com/nekohasekai/open-screen-sharing/internal/rfb/media"
+)
+
+type bridge struct {
+	mu        sync.Mutex
+	callbacks C.TVAppleCallbacks
+	server    *rfb.Server
+	listener  net.Listener
+	screen    rfb.ServerScreen
+	sessions  map[*rfb.ServerSession]struct{}
+	video     *videoFeed
+	input     *inputMapper
+}
+
+var g = &bridge{sessions: make(map[*rfb.ServerSession]struct{})}
+
+func (b *bridge) logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	cmsg := C.CString("[apple] " + msg)
+	defer C.free(unsafe.Pointer(cmsg))
+	b.mu.Lock()
+	cb := b.callbacks
+	b.mu.Unlock()
+	C.tv_call_log(cb, cmsg)
+}
+
+//export TVAppleSetCallbacks
+func TVAppleSetCallbacks(cb C.TVAppleCallbacks) {
+	g.mu.Lock()
+	g.callbacks = cb
+	g.mu.Unlock()
+}
+
+//export TVAppleStart
+func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, width, height C.int, scale C.double, model *C.char) C.int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.server != nil {
+		return -1
+	}
+	g.screen = rfb.ServerScreen{
+		Width:  int(width),
+		Height: int(height),
+		Scale:  float64(scale),
+		Model:  C.GoString(model),
+	}
+	if g.screen.Scale <= 0 {
+		g.screen.Scale = 2
+	}
+	g.video = newVideoFeed(g)
+	g.input = newInputMapper(g)
+
+	logger := slog.New(slog.NewTextHandler(logWriter{b: g}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	server, err := rfb.NewServer(rfb.ServerOptions{
+		Name:             C.GoString(name),
+		Username:         C.GoString(username),
+		Password:         C.GoString(password),
+		NoAuthentication: noAuth != 0,
+		Logger:           logger,
+		Handler:          (*handler)(g),
+		SystemCommands: []rfb.SystemCommand{
+			rfb.SystemCommandLaunchpad, rfb.SystemCommandShowDesktop,
+			rfb.SystemCommandMissionControl, rfb.SystemCommandAppWindows,
+		},
+		DeviceModel: C.GoString(model),
+		Media: media.ServerStreamConfig{
+			VideoPort:       uint16(port) + 1,
+			AudioPort:       uint16(port) + 2,
+			DisableAudioLeg: true,
+			ListenUDP: func(p uint16) (*net.UDPConn, error) {
+				return net.ListenUDP("udp", &net.UDPAddr{Port: int(p)})
+			},
+		},
+	})
+	if err != nil {
+		g.logf("NewServer: %v", err)
+		return -2
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", int(port)))
+	if err != nil {
+		g.logf("listen %d: %v", int(port), err)
+		return -3
+	}
+	g.server = server
+	g.listener = listener
+	go func() {
+		err := server.Serve(listener)
+		g.logf("serve ended: %v", err)
+	}()
+	g.logf("Apple RFB server listening on tcp/%d (mediastream udp/%d), screen %dx%d@%.0fx model %s",
+		int(port), int(port)+1, g.screen.Width, g.screen.Height, g.screen.Scale, g.screen.Model)
+	return 0
+}
+
+//export TVAppleStop
+func TVAppleStop() {
+	g.mu.Lock()
+	server := g.server
+	g.server = nil
+	g.listener = nil
+	video := g.video
+	g.mu.Unlock()
+	if video != nil {
+		video.closeAll()
+	}
+	if server != nil {
+		_ = server.Close()
+	}
+}
+
+//export TVAppleFeedAccessUnit
+func TVAppleFeedAccessUnit(data *C.uint8_t, length C.int, ptsMicros C.int64_t, keyframe C.int) {
+	if data == nil || length <= 0 {
+		return
+	}
+	au := C.GoBytes(unsafe.Pointer(data), length)
+	g.mu.Lock()
+	video := g.video
+	g.mu.Unlock()
+	if video != nil {
+		video.feed(au, int64(ptsMicros), keyframe != 0)
+	}
+}
+
+//export TVAppleScreenChanged
+func TVAppleScreenChanged(width, height C.int, scale C.double) {
+	g.mu.Lock()
+	g.screen.Width = int(width)
+	g.screen.Height = int(height)
+	if scale > 0 {
+		g.screen.Scale = float64(scale)
+	}
+	server := g.server
+	g.mu.Unlock()
+	if server != nil {
+		server.ScreenChanged()
+	}
+}
+
+//export TVAppleClipboardChanged
+func TVAppleClipboardChanged() {
+	g.mu.Lock()
+	server := g.server
+	g.mu.Unlock()
+	if server != nil {
+		server.ClipboardChanged()
+	}
+}
+
+type logWriter struct{ b *bridge }
+
+func (w logWriter) Write(p []byte) (int, error) {
+	w.b.logf("%s", string(p))
+	return len(p), nil
+}
+
+// handler implements rfb.ServerHandler.
+type handler bridge
+
+func (h *handler) b() *bridge { return (*bridge)(h) }
+
+func (h *handler) Screen() rfb.ServerScreen {
+	b := h.b()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.screen
+}
+
+func (h *handler) SessionStarted(session *rfb.ServerSession) {
+	b := h.b()
+	b.mu.Lock()
+	b.sessions[session] = struct{}{}
+	count := len(b.sessions)
+	cb := b.callbacks
+	b.mu.Unlock()
+	b.logf("viewer session started (%d live)", count)
+	C.tv_call_session(cb, 1, C.int(count))
+	// Locked-screen connect: ask the ObjC side to wake and auto-unlock.
+	if C.tv_call_lock_state(cb) == 1 {
+		b.logf("device is locked; requesting wake/auto-unlock")
+		C.tv_call_wake_unlock(cb)
+	}
+}
+
+func (h *handler) SessionEnded(session *rfb.ServerSession, err error) {
+	b := h.b()
+	b.mu.Lock()
+	delete(b.sessions, session)
+	count := len(b.sessions)
+	cb := b.callbacks
+	input := b.input
+	b.mu.Unlock()
+	b.logf("viewer session ended (%d live): %v", count, err)
+	if input != nil {
+		input.reset()
+	}
+	C.tv_call_session(cb, 0, C.int(count))
+}
+
+func (h *handler) HandleEvent(session *rfb.ServerSession, event rfb.ViewerEvent) {
+	b := h.b()
+	switch event := event.(type) {
+	case rfb.ViewerPointer, rfb.ViewerKey, rfb.ViewerScroll, rfb.ViewerGesture, rfb.ViewerSystemCommand:
+		b.mu.Lock()
+		input := b.input
+		b.mu.Unlock()
+		if input != nil {
+			input.handle(event)
+		}
+	case rfb.ViewerClipboard:
+		if event.Clipboard != nil {
+			if text, ok := event.Clipboard.Text(); ok {
+				b.mu.Lock()
+				cb := b.callbacks
+				b.mu.Unlock()
+				ctext := C.CString(text)
+				C.tv_call_clipboard_set(cb, ctext)
+				C.free(unsafe.Pointer(ctext))
+			}
+		}
+	case rfb.ViewerClipboardSharing, rfb.ViewerMode:
+		// Observe/control mode and clipboard sharing need no local action:
+		// input is dropped by the server layer in observe mode.
+	}
+}
+
+func (h *handler) Clipboard(ctx context.Context) (*rfb.Clipboard, error) {
+	b := h.b()
+	b.mu.Lock()
+	cb := b.callbacks
+	b.mu.Unlock()
+	ctext := C.tv_call_clipboard_get(cb)
+	if ctext == nil {
+		return &rfb.Clipboard{}, nil
+	}
+	text := C.GoString(ctext)
+	C.free(unsafe.Pointer(ctext))
+	return rfb.NewTextClipboard(text), nil
+}
+
+func (h *handler) OpenVideo(ctx context.Context, request media.ServerVideoRequest) (media.ServerVideoSource, error) {
+	b := h.b()
+	b.mu.Lock()
+	video := b.video
+	screen := b.screen
+	cb := b.callbacks
+	b.mu.Unlock()
+	if video == nil {
+		return nil, fmt.Errorf("apple: video feed not ready")
+	}
+	b.logf("OpenVideo mode=%s tiles=%d maxBitrate=%d audio=%v clientSSRC=%d",
+		request.Mode, request.TilesPerFrame, request.MaximumBitrate, request.Audio, request.ClientSSRC)
+	// Wake/unlock also on video open: the viewer may connect while the
+	// display is asleep even if the session started unlocked-but-dark.
+	if C.tv_call_lock_state(cb) == 1 {
+		C.tv_call_wake_unlock(cb)
+	}
+	return video.open(request, screen)
+}
+
+func (h *handler) OpenAudio() (media.ServerAudioSource, error) {
+	return nil, media.ErrAudioUnsupported
+}
+
+func main() {}
