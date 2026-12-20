@@ -1,0 +1,107 @@
+name: Build TrollVNC (TrollStore)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-trollstore.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-trollstore
+  cancel-in-progress: false
+
+env:
+  FINALPACKAGE: 1
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+
+jobs:
+  build:
+    name: Build TrollStore tipa (bootstrap, non-jailbroken)
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          brew install xcbeautify ldid-procursus p7zip make
+
+      - name: Checkout roothide/theos
+        uses: actions/checkout@v4
+        with:
+          repository: roothide/theos
+          path: theos-roothide
+          submodules: recursive
+
+      - name: Install iOS SDKs
+        run: |
+          export THEOS=$GITHUB_WORKSPACE/theos-roothide
+          cd theos-roothide
+          ./bin/install-sdk iPhoneOS16.5
+          ./bin/install-sdk iPhoneOS14.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "16.2"
+
+      - name: Build TrollStore package (bootstrap scheme only)
+        run: |
+          source devkit/bootstrap.sh
+          FINALPACKAGE=1 gmake clean package
+          ls -lh packages/
+
+      - name: Verify and prepare tipa/ipa
+        id: pkg
+        run: |
+          set -euo pipefail
+          PACKAGE_VERSION=$(grep -E '^export PACKAGE_VERSION' Makefile | awk '{print $4}')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          TIPA="packages/TrollVNC_${PACKAGE_VERSION}.tipa"
+          test -f "$TIPA"
+          echo "== tipa contents (key files) =="
+          unzip -l "$TIPA" | grep -E 'Payload/TrollVNC\.app/(Info\.plist|TrollVNC|trollvncserver|trollvncmanager)$'
+          unzip -l "$TIPA" | grep -q 'Payload/TrollVNC.app/trollvncserver'
+          unzip -l "$TIPA" | grep -q 'Payload/TrollVNC.app/Info.plist'
+          cp "$TIPA" "packages/TrollVNC_${PACKAGE_VERSION}.ipa"
+          shasum -a 256 "$TIPA" "packages/TrollVNC_${PACKAGE_VERSION}.ipa" | tee packages/SHA256SUMS.txt
+          echo "version=$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=trollstore-v${PACKAGE_VERSION}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrollVNC-TrollStore-${{ steps.pkg.outputs.version }}
+          path: |
+            packages/*.tipa
+            packages/*.ipa
+            packages/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: TrollVNC ${{ steps.pkg.outputs.version }} (TrollStore)
+          body: |
+            TrollVNC ${{ steps.pkg.outputs.version }} — non-jailbroken TrollStore build (bootstrap scheme), built by GitHub Actions from commit ${{ steps.pkg.outputs.short_sha }} of this fork of owngoal-dev/TrollVNC.
+
+            - `TrollVNC_${{ steps.pkg.outputs.version }}.tipa`: install with TrollStore (recommended).
+            - `TrollVNC_${{ steps.pkg.outputs.version }}.ipa`: identical package with an .ipa extension, for tools that only accept .ipa. It still requires TrollStore's fake-signing entitlements; it will not work with ordinary sideloading.
+          files: |
+            packages/*.tipa
+            packages/*.ipa
+            packages/SHA256SUMS.txt
+          draft: false
+          prerelease: false
