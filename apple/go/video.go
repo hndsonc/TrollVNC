@@ -40,7 +40,7 @@ const (
 	// (media.featureListH264 in Open Screen Sharing's offer.go), the HEVC
 	// POS:5/SW:1 pair from its native screen answer.
 	featureStringHEVC = "FLS;POS:5;EOD:1;SW:1"
-	featureStringH264 = "FLS;POS:0;EOD:1;SW:4"
+	featureStringH264 = "FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;SW:4;AR:16/9,5/8;XR:16/9,5/8;"
 
 	// featureTrailerEndOfFrame is the EOD bit (bit 1) of the control
 	// byte VideoProcessing appends after the last VCL NAL's RBSP.

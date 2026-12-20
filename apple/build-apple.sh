@@ -77,7 +77,7 @@ patch("internal/rfb/media/server_negotiation.go", [
     (
         '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n',
         '\tanswerFeatureString        = "FLS;POS:5;EOD:1;SW:1"\n'
-        '\tanswerFeatureStringH264    = "FLS;POS:0;EOD:1;SW:4"\n',
+        '\tanswerFeatureStringH264    = "FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;SW:4;AR:16/9,5/8;XR:16/9,5/8;"\n',
     ),
     (
         "\tpayload.addUint(1, payloadTypeHEVC)\n",
