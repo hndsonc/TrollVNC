@@ -896,6 +896,37 @@ patch("internal/rfb/media/server_stream.go", [
     ),
 ])
 print("[build-apple] media negotiation logging patch applied", file=sys.stderr)
+
+# Silent audio leg RTCP keepalive: our audio source sends no RTP packets
+# (no system-audio capture), so output.started never becomes true and
+# housekeep never sends RTCP sender reports on the audio leg.
+# AVConference then tears the whole High Performance session down after
+# ~6s with AVCAudioStream streamDidRTCPTimeOut ("Last RTCP packet
+# receive time:nan", Mac log 2026-12-21 01:27:53-56, virtual-display
+# sessions only). Synthesize a sender report for the audio leg even
+# with zero packets sent so the RTCP timeout never fires. This is
+# keepalive only, not audio transmission.
+patch("internal/rfb/media/server_rtcp.go", [(
+    """	output := l.outputs[active.ssrc]
+	if output == nil || !output.started {
+		return nil, false
+	}
+""",
+    """	output := l.outputs[active.ssrc]
+	if output == nil || !output.started {
+		if l.name != "audio" || l.reports == nil {
+			return nil, false
+		}
+		ntp := ntpTime(now)
+		timestamp := uint32(now.Unix() * int64(l.clockRate))
+		packet := senderReport(active.ssrc, ntp, timestamp, 0, 0)
+		l.sentReports[l.sentNext] = sentReport{middle: uint32(ntp >> 16), at: now}
+		l.sentNext = (l.sentNext + 1) % len(l.sentReports)
+		return l.reports.appendProtected(nil, packet), true
+	}
+""",
+)])
+print("[build-apple] silent audio RTCP keepalive patch applied", file=sys.stderr)
 print("[build-apple] H.264 negotiation patch applied", file=sys.stderr)
 PYEOF
 

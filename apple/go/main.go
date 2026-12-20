@@ -314,14 +314,17 @@ func (h *handler) OpenVideo(ctx context.Context, request media.ServerVideoReques
 }
 
 // OpenAudio returns a silent source: the answer carries an audio blob
-// and the audio leg stays up (RTCP sender reports flow), but no audio
-// packets are sent. TrollVNC has no system-audio capture; a present but
-// silent leg matches native servers' negotiation shape better than an
-// empty audio answer, which macOS ScreenSharing may reject.
+// and the audio leg stays up, but no audio packets are sent. TrollVNC
+// has no system-audio capture; a present but silent leg matches native
+// servers' negotiation shape better than an empty audio answer, which
+// macOS ScreenSharing may reject. RTCP sender reports on the audio leg
+// are synthesized by the build-apple.sh keepalive patch: without them
+// AVConference tears virtual-display sessions down after ~6s
+// (AVCAudioStream RTCP timeout, device log 2026-12-21).
 func (h *handler) OpenAudio() (media.ServerAudioSource, error) {
 	var seed [4]byte
 	_, _ = rand.Read(seed[:])
-	source := &silentAudioSource{info: media.ServerAudioInfo{
+	source := &silentAudioSource{bridge: h.b(), info: media.ServerAudioInfo{
 		SSRC: binary.BigEndian.Uint32(seed[:]) | 1,
 	}}
 	h.b().logf("OpenAudio: silent audio source ssrc=%d", source.info.SSRC)
@@ -329,7 +332,9 @@ func (h *handler) OpenAudio() (media.ServerAudioSource, error) {
 }
 
 type silentAudioSource struct {
-	info media.ServerAudioInfo
+	info     media.ServerAudioInfo
+	bridge   *bridge
+	rtcpSeen int
 }
 
 func (s *silentAudioSource) Info() media.ServerAudioInfo { return s.info }
@@ -339,7 +344,13 @@ func (s *silentAudioSource) ReadPacket(ctx context.Context, buffer []byte) (int,
 	return 0, false, ctx.Err()
 }
 
-func (s *silentAudioSource) WriteRTCP(packet []byte) error { return nil }
+func (s *silentAudioSource) WriteRTCP(packet []byte) error {
+	s.rtcpSeen++
+	if s.rtcpSeen == 1 || s.rtcpSeen%30 == 0 {
+		s.bridge.logf("audio leg: client RTCP received count=%d bytes=%d", s.rtcpSeen, len(packet))
+	}
+	return nil
+}
 
 func (s *silentAudioSource) Close() error { return nil }
 

@@ -40,6 +40,12 @@
 - (void)_updateTouchPoints:(CGPoint *)points count:(NSUInteger)count;
 @end
 
+// Classic VNC client state (trollvncserver.mm), for AssistiveTouch
+// restore coordination: never disable the dot under a live classic
+// session; hand the restore duty to the classic path instead.
+extern "C" int TVAppleClassicClientCount(void);
+extern "C" void TVAppleClassicAdoptRestoreAssist(void);
+
 #pragma mark - Preferences
 
 static int gCLIAppleEnabled = -1; // -1 unset, 0 off, 1 on
@@ -267,6 +273,7 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     int _sessionCount;
     uint32_t _powerAssertion;
     BOOL _autoAssistEnabled; // classic-connect parity priming
+    BOOL _restoreAssist;     // we enabled AssistiveTouch; restore on last session end
     BOOL _hidPrimed;         // hardwareUnlock sent once per process // IOPMAssertionID, 0 = none
 
     // Auto-unlock
@@ -939,8 +946,9 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
         TVLog(@"[apple] priming: clipboard listening started");
 #if !TARGET_OS_SIMULATOR
         if (_autoAssistEnabled && ![PSAssistiveTouchSettingsDetail isEnabled]) {
+            _restoreAssist = YES;
             [PSAssistiveTouchSettingsDetail setEnabled:YES];
-            TVLog(@"[apple] priming: AssistiveTouch enabled (AutoAssist)");
+            TVLog(@"[apple] priming: AssistiveTouch enabled (AutoAssist, was off, will restore on disconnect)");
         } else {
             TVLog(@"[apple] priming: AssistiveTouch autoAssist=%d enabled=%d",
                   _autoAssistEnabled, [PSAssistiveTouchSettingsDetail isEnabled]);
@@ -977,6 +985,25 @@ static NSString *TVAppleKeysymToString(uint32_t ks) {
                 releaseFn(_powerAssertion);
             _powerAssertion = 0;
         }
+#if !TARGET_OS_SIMULATOR
+        // Mirror classic AutoAssist teardown: if priming enabled
+        // AssistiveTouch (it was off before), turn the dot back off
+        // when the last High Performance session ends. If a classic
+        // session is still live, hand restore duty to it instead of
+        // disabling under it.
+        if (_restoreAssist) {
+            _restoreAssist = NO;
+            int classic = TVAppleClassicClientCount();
+            if (classic > 0) {
+                TVAppleClassicAdoptRestoreAssist();
+                TVLog(@"[apple] priming: AssistiveTouch restore handed to classic session (classic clients=%d)", classic);
+            } else {
+                [PSAssistiveTouchSettingsDetail setEnabled:NO];
+                TVLog(@"[apple] priming: AssistiveTouch disabled (restored, was off before session) enabled=%d",
+                      [PSAssistiveTouchSettingsDetail isEnabled]);
+            }
+        }
+#endif
     }
 }
 

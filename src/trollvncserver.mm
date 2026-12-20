@@ -3115,6 +3115,17 @@ static BOOL gIsClipboardStarted = NO;
 static BOOL gRestoreAssist = NO;
 #endif
 
+#ifdef TV_APPLE_MODE
+// [apple-mode] AssistiveTouch restore coordination with the High
+// Performance bridge (apple/bridge.mm).
+extern "C" int TVAppleClassicClientCount(void) { return gClientCount; }
+extern "C" void TVAppleClassicAdoptRestoreAssist(void) {
+#if !TARGET_OS_SIMULATOR
+    gRestoreAssist = YES;
+#endif
+}
+#endif
+
 static void clientGoneHook(rfbClientPtr cl) {
     // Free per-client state
     TVClientState *st = tvGetClientState(cl);
