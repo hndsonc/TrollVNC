@@ -44,10 +44,10 @@ func (b *bridge) logf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	cmsg := C.CString("[apple] " + msg)
 	defer C.free(unsafe.Pointer(cmsg))
-	b.mu.Lock()
-	cb := b.callbacks
-	b.mu.Unlock()
-	C.tv_call_log(cb, cmsg)
+	// Deliberately no b.mu here: TVAppleStart logs while holding it, and
+	// Go mutexes are not reentrant (that deadlocked server startup).
+	// callbacks is set once via TVAppleSetCallbacks before TVAppleStart.
+	C.tv_call_log(b.callbacks, cmsg)
 }
 
 //export TVAppleSetCallbacks
@@ -59,16 +59,21 @@ func TVAppleSetCallbacks(cb C.TVAppleCallbacks) {
 
 //export TVAppleStart
 func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, width, height C.int, scale C.double, model *C.char) C.int {
+	return C.int(startApple(int(port), C.GoString(name), C.GoString(username), C.GoString(password),
+		noAuth != 0, int(width), int(height), float64(scale), C.GoString(model)))
+}
+
+func startApple(port int, name, username, password string, noAuth bool, width, height int, scale float64, model string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.server != nil {
 		return -1
 	}
 	g.screen = rfb.ServerScreen{
-		Width:  int(width),
-		Height: int(height),
-		Scale:  float64(scale),
-		Model:  C.GoString(model),
+		Width:  width,
+		Height: height,
+		Scale:  scale,
+		Model:  model,
 	}
 	if g.screen.Scale <= 0 {
 		g.screen.Scale = 2
@@ -78,17 +83,17 @@ func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, wi
 
 	logger := slog.New(slog.NewTextHandler(logWriter{b: g}, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	server, err := rfb.NewServer(rfb.ServerOptions{
-		Name:             C.GoString(name),
-		Username:         C.GoString(username),
-		Password:         C.GoString(password),
-		NoAuthentication: noAuth != 0,
+		Name:             name,
+		Username:         username,
+		Password:         password,
+		NoAuthentication: noAuth,
 		Logger:           logger,
 		Handler:          (*handler)(g),
 		SystemCommands: []rfb.SystemCommand{
 			rfb.SystemCommandLaunchpad, rfb.SystemCommandShowDesktop,
 			rfb.SystemCommandMissionControl, rfb.SystemCommandAppWindows,
 		},
-		DeviceModel: C.GoString(model),
+		DeviceModel: model,
 		Media: media.ServerStreamConfig{
 			VideoPort:       uint16(port) + 1,
 			AudioPort:       uint16(port) + 2,
@@ -102,9 +107,9 @@ func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, wi
 		g.logf("NewServer: %v", err)
 		return -2
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", int(port)))
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
-		g.logf("listen %d: %v", int(port), err)
+		g.logf("listen %d: %v", port, err)
 		return -3
 	}
 	g.server = server
@@ -114,7 +119,7 @@ func TVAppleStart(port C.int, name, username, password *C.char, noAuth C.int, wi
 		g.logf("serve ended: %v", err)
 	}()
 	g.logf("Apple RFB server listening on tcp/%d (mediastream udp/%d), screen %dx%d@%.0fx model %s",
-		int(port), int(port)+1, g.screen.Width, g.screen.Height, g.screen.Scale, g.screen.Model)
+		port, port+1, g.screen.Width, g.screen.Height, g.screen.Scale, g.screen.Model)
 	return 0
 }
 

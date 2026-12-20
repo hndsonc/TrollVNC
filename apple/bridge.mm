@@ -206,9 +206,11 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
 #pragma mark Start/stop
 
 - (void)startIfEnabled {
+    NSLog(@"[apple] startIfEnabled entered (started=%d)", _started);
     if (_started)
         return;
     NSDictionary *prefs = TVApplePrefs();
+    NSLog(@"[apple] prefs keys: %@", [[prefs allKeys] sortedArrayUsingSelector:@selector(compare:)]);
 
     BOOL enabled = YES;
     NSNumber *enabledN = prefs[@"AppleModeEnabled"];
@@ -269,6 +271,8 @@ static NSString *TVAppleKeysymToString(uint32_t ks);
     callbacks.wakeAndUnlock = TVAppleWakeUnlockCallback;
     TVAppleSetCallbacks(callbacks);
 
+    NSLog(@"[apple] calling TVAppleStart port=%d user=%@ name=%@ screen=%dx%d@%.0fx model=%@", _port, username, _name,
+          _srcWidth, _srcHeight, _scale, _model);
     int result = TVAppleStart(_port, (char *)_name.UTF8String, (char *)username.UTF8String,
                               (char *)(password.UTF8String ?: ""), noAuth ? 1 : 0, _srcWidth, _srcHeight, _scale,
                               (char *)_model.UTF8String);

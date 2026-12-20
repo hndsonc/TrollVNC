@@ -4228,11 +4228,14 @@ int main(int argc, const char *argv[]) {
         prepareBulletinManager();
         prepareClipboardManager();
         prepareScreenCapturer();
-#ifdef TV_APPLE_MODE
-        TVAppleBridgeStartIfEnabled(); // [apple-mode]
-#endif
 
         initializeAndRunRfbServer();
+
+#ifdef TV_APPLE_MODE
+        NSLog(@"[apple] starting Apple mode bridge"); // [apple-mode]
+        TVAppleBridgeStartIfEnabled(); // [apple-mode]
+        NSLog(@"[apple] Apple mode bridge start returned"); // [apple-mode]
+#endif
 
         installSignalHandlers();
         installTerminationHandlers();
