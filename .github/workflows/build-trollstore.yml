@@ -189,7 +189,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.decide.outputs.tag }}
-          name: TrollVNC ${{ steps.decide.outputs.version }} (TrollStore)${{ steps.decide.outputs.apple == '1' && ' + Apple mode' || '' }}
+          name: TrollVNC ${{ steps.decide.outputs.version }} (TrollStore)${{ steps.decide.outputs.apple == '1' && ' + High Performance Screen Sharing' || '' }}
           body: |
             TrollVNC ${{ steps.decide.outputs.version }} — non-jailbroken TrollStore build (bootstrap scheme), built by GitHub Actions from upstream owngoal-dev/TrollVNC@${{ steps.sync.outputs.upstream_short }} via this fork. This fork syncs upstream weekly (Mondays 09:30 Asia/Singapore) and rebuilds only when the source has changed.
 

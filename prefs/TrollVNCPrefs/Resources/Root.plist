@@ -153,14 +153,14 @@
 			<string>8 characters max.</string>
 		</dict>
 
-		<!-- [apple-mode] Apple high-performance mode -->
+		<!-- [apple-mode] High Performance Screen Sharing -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Apple Mode</string>
+			<string>High Performance Screen Sharing</string>
 			<key>footerText</key>
-			<string>Apple high-performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these.</string>
+			<string>High Performance screen sharing (macOS Screen Sharing / Open Screen Sharing) on its own port, alongside classic VNC. Requires a password below or the full-access password above. Restart the server after changing these.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -170,7 +170,7 @@
 			<key>key</key>
 			<string>AppleModeEnabled</string>
 			<key>label</key>
-			<string>Apple Mode</string>
+			<string>High Performance</string>
 			<key>default</key>
 			<true/>
 		</dict>
@@ -182,7 +182,7 @@
 			<key>key</key>
 			<string>ApplePort</string>
 			<key>label</key>
-			<string>Apple Port</string>
+			<string>High Performance Port</string>
 			<key>default</key>
 			<integer>5900</integer>
 			<key>decimal</key>
@@ -202,7 +202,7 @@
 			<key>key</key>
 			<string>AppleUsername</string>
 			<key>label</key>
-			<string>Apple Username</string>
+			<string>Username</string>
 			<key>default</key>
 			<string>mobile</string>
 			<key>noAutoCorrect</key>
@@ -218,7 +218,7 @@
 			<key>key</key>
 			<string>ApplePassword</string>
 			<key>label</key>
-			<string>Apple Password</string>
+			<string>Password</string>
 			<key>placeholder</key>
 			<string>Defaults to full-access password</string>
 		</dict>

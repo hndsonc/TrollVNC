@@ -1,9 +1,9 @@
-# Apple mode for TrollVNC (apple-mode branch)
+# High Performance Screen Sharing for TrollVNC (apple-mode branch)
 
 Adds the four features classic TrollVNC lacks, on iOS 15–16 TrollStore
 devices, alongside the existing classic VNC server:
 
-1. **Apple high-performance mode** — macOS ScreenSharing.app and Open Screen
+1. **High Performance Screen Sharing** — macOS ScreenSharing.app and Open Screen
    Sharing clients connect with the Apple RFB + mediastream protocol
    (HEVC video over SRTP/UDP; H.264 fallback, see below) instead of
    classic RFB framebuffer updates.
@@ -16,8 +16,8 @@ devices, alongside the existing classic VNC server:
 4. **Auto-unlock** — optionally enters the numeric passcode automatically
    when a viewer connects to a locked device.
 
-Classic VNC keeps working unchanged on its port (default 5901); Apple mode
-listens on its own port (default **5900** TCP, mediastream UDP 5901/5902 —
+Classic VNC keeps working unchanged on its port (default 5901); High
+Performance Screen Sharing listens on its own port (default **5900** TCP, mediastream UDP 5901/5902 —
 note the UDP ports are independent of classic VNC's TCP 5901).
 
 ## Architecture
@@ -65,12 +65,13 @@ GitHub workflow (apple-mode branch only; main is untouched).
 
 ## Enabling
 
-In TrollVNC settings → **Apple Mode**:
+In TrollVNC settings → **High Performance Screen Sharing**:
 
-- **Apple Mode** on (default on in apple-mode builds)
-- **Apple Port** 5900, **Apple Username** `mobile`
-- **Apple Password** — or leave empty to reuse the full-access password.
-  If neither is set, Apple mode refuses to start (no open server).
+- **High Performance** on (default on in apple-mode builds)
+- **High Performance Port** 5900, **Username** `mobile`
+- **Password** — or leave empty to reuse the full-access password.
+  If neither is set, High Performance Screen Sharing refuses to start
+  (no open server).
 - **Auto Unlock** + **Device Passcode** (numeric only) if wanted.
 
 CLI equivalents: `trollvncserver -apple on|off -appleport 5900`.
@@ -91,7 +92,7 @@ settings. From Open Screen Sharing, add the device as a normal server.
 ## Limitations
 
 - **BFU:** after a reboot, before the first manual unlock, TrollVNC cannot
-  run, so neither classic nor Apple mode can connect. This is an iOS
+  run, so neither classic VNC nor High Performance Screen Sharing can connect. This is an iOS
   data-protection boundary, not fixable in userspace.
 - **Orientation:** capture and touch use the portrait framebuffer. In
   landscape apps the picture is the portrait frame with rotated content;
